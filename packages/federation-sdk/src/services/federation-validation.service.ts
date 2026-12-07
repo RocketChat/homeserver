@@ -4,14 +4,18 @@ import { singleton } from 'tsyringe';
 
 import { ConfigService } from './config.service';
 import { EventAuthorizationService } from './event-authorization.service';
-import { FederationRequestService } from './federation-request.service';
+import { FederationRequestError, FederationRequestService } from './federation-request.service';
 import { StateService } from './state.service';
 import { FederationEndpoints } from '../specs/federation-api';
 
 export class FederationValidationError extends Error {
 	public error: string;
 
-	constructor(public code: 'POLICY_DENIED' | 'CONNECTION_FAILED' | 'USER_NOT_FOUND', public userMessage: string) {
+	constructor(
+		public code: 'POLICY_DENIED' | 'CONNECTION_FAILED' | 'USER_NOT_FOUND',
+		public userMessage: string,
+		public readonly details: { userId?: UserID; domain?: string } = {},
+	) {
 		super(userMessage);
 		this.name = 'FederationValidationError';
 		this.error = `federation-${code.toLowerCase().replace(/_/g, '-')}`;
@@ -31,6 +35,18 @@ export class FederationValidationService {
 		const domain = extractDomainFromId(userId);
 		await this.checkDomainReachable(domain);
 		await this.checkUserExists(userId, domain);
+	}
+
+	/**
+	 * Validates every remote user before anything is persisted, so a failure leaves no state behind.
+	 * Each remote domain is checked once; the reported failure is the first one in the given order.
+	 */
+	async validateOutboundUsers(userIds: UserID[]): Promise<void> {
+		const remoteUserIds = userIds.filter((userId) => extractDomainFromId(userId) !== this.configService.serverName);
+		const domains = [...new Set(remoteUserIds.map((userId) => extractDomainFromId(userId)))];
+
+		await this.throwFirstFailure(domains.map((domain) => this.checkDomainReachable(domain)));
+		await this.throwFirstFailure(remoteUserIds.map((userId) => this.checkUserExists(userId, extractDomainFromId(userId))));
 	}
 
 	async validateOutboundInvite(userId: UserID, roomId: RoomID): Promise<void> {
@@ -74,6 +90,7 @@ export class FederationValidationService {
 			throw new FederationValidationError(
 				'CONNECTION_FAILED',
 				'Connection Failed. The server domain could not be reached or does not support federation.',
+				{ domain },
 			);
 		}
 	}
@@ -91,11 +108,28 @@ export class FederationValidationService {
 			}>(domain, uri, queryParams);
 
 			await this.withTimeout(profilePromise, timeoutMs);
-		} catch (_error) {
+		} catch (error) {
+			if (error instanceof FederationRequestError && error.response.status === 404) {
+				throw new FederationValidationError(
+					'USER_NOT_FOUND',
+					"Invitation blocked. The specified user couldn't be found on their homeserver.",
+					{ userId, domain },
+				);
+			}
+
 			throw new FederationValidationError(
-				'USER_NOT_FOUND',
-				"Invitation blocked. The specified user couldn't be found on their homeserver.",
+				'CONNECTION_FAILED',
+				"Connection Failed. The user's homeserver could not confirm the user exists.",
+				{ userId, domain },
 			);
+		}
+	}
+
+	private async throwFirstFailure(checks: Promise<void>[]): Promise<void> {
+		const results = await Promise.allSettled(checks);
+		const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+		if (failure) {
+			throw failure.reason;
 		}
 	}
 

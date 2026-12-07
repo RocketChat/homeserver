@@ -64,6 +64,9 @@ describe('RoomService', async () => {
 			async validateOutboundUser() {
 				return true;
 			},
+			async validateOutboundUsers() {
+				return true;
+			},
 			async validateOutboundInvite() {
 				return true;
 			},

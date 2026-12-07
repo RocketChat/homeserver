@@ -1325,6 +1325,8 @@ export class RoomService {
 	}
 
 	async createDirectMessage({ creatorUserId, members }: { creatorUserId: UserID; members: UserID[] }) {
+		await this.federationValidationService.validateOutboundUsers(members);
+
 		const roomCreateEvent = PersistentEventFactory.newCreateEvent(creatorUserId, this.configService.defaultRoomVersion);
 
 		await this.stateService.signEvent(roomCreateEvent);
@@ -1473,9 +1475,6 @@ export class RoomService {
 			const targetServerName = extractDomainFromId(member);
 
 			if (targetServerName !== this.configService.serverName) {
-				// TODO this may not be the best place to do this validation
-				await this.federationValidationService.validateOutboundInvite(member, roomCreateEvent.roomId);
-
 				// get signed invite event
 				const inviteResponse = await this.federationService.inviteUser(targetMembershipEvent, roomCreateEvent.version);
 
