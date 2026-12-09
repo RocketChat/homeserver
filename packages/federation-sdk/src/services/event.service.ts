@@ -1,13 +1,6 @@
-import type {
-	BaseEDU,
-	EventStagingStore,
-	PresenceEDU,
-	RoomPowerLevelsEvent,
-	ReceiptEDU,
-	TypingEDU,
-	EventStore,
-} from '@rocket.chat/federation-core';
+import type { BaseEDU, EventStagingStore, PresenceEDU, ReceiptEDU, TypingEDU, EventStore } from '@rocket.chat/federation-core';
 import { isPresenceEDU, isReceiptEDU, isTypingEDU, checkSignAndHashes, createLogger } from '@rocket.chat/federation-core';
+import { encodeCanonicalJson } from '@rocket.chat/federation-crypto';
 import {
 	type EventID,
 	type Pdu,
@@ -26,10 +19,30 @@ import { EventEmitterService } from './event-emitter.service';
 import { EventNotifierService } from './event-notifier.service';
 import { ServerService } from './server.service';
 import { StateService } from './state.service';
+import { StickyEventService } from './sticky-event.service';
 import { StagingAreaQueue } from '../queues/staging-area.queue';
 import { EventStagingRepository } from '../repositories/event-staging.repository';
 import { EventRepository } from '../repositories/event.repository';
 import { getEventSchemaForType } from '../utils/event-schemas';
+
+// every room version caps both: https://spec.matrix.org/v1.19/rooms/v1/#event-format
+const MAX_PREV_EVENTS = 20;
+const MAX_AUTH_EVENTS = 10;
+// https://spec.matrix.org/v1.19/client-server-api/#size-limits
+const MAX_PDU_SIZE = 65536;
+const MAX_LOGGED_SCHEMA_ISSUES = 10;
+const MAX_LOGGED_FIELD_LENGTH = 255;
+
+/** identifies a rejected PDU in the logs without copying contents of unbounded size into them */
+function summarizeEventForLog(event: Pdu) {
+	const field = (value: unknown) => (typeof value === 'string' ? value.slice(0, MAX_LOGGED_FIELD_LENGTH) : typeof value);
+
+	return {
+		type: field(event.type),
+		room_id: field(event.room_id),
+		sender: field(event.sender),
+	};
+}
 
 export interface AuthEventParams {
 	roomId: string;
@@ -53,6 +66,7 @@ export class EventService {
 		@inject(delay(() => EventStagingRepository))
 		private readonly eventStagingRepository: EventStagingRepository,
 		private readonly eventNotifierService: EventNotifierService,
+		private readonly stickyEventService: StickyEventService,
 	) {}
 
 	async getEventById<T extends PduType, P extends EventStore<PduForType<T>>>(eventId: EventID, type?: T): Promise<P | null> {
@@ -144,6 +158,11 @@ export class EventService {
 		const eventsByRoomId = new Map<RoomID, Pdu[]>();
 		for (const event of pdus) {
 			const roomId = event.room_id;
+			// only a v12+ create event lacks a room_id, and a create never legitimately arrives in a transaction
+			if (!roomId) {
+				this.logger.warn({ origin, type: event.type }, 'Dropping received PDU without room_id');
+				continue;
+			}
 			if (!eventsByRoomId.has(roomId)) {
 				eventsByRoomId.set(roomId, []);
 			}
@@ -169,7 +188,7 @@ export class EventService {
 			Array.from(eventsByRoomId.entries()).map(async ([roomId, events]) => {
 				for await (const event of events) {
 					try {
-						await this.validateEvent(event);
+						await this.validateEvent(event, roomId);
 					} catch (err) {
 						// this is a very specific use case where a remove server invites and then bans/kicks a user,
 						// we need to emit something so the client can update the membership status to rejected instead of invite
@@ -187,14 +206,14 @@ export class EventService {
 							this.logger.error({
 								msg: 'Event validation failed',
 								origin,
-								event,
+								event: summarizeEventForLog(event),
 								err,
 							});
 						}
 						continue;
 					}
 
-					const roomVersion = await getRoomVersion(event.room_id);
+					const roomVersion = await getRoomVersion(roomId);
 
 					const pdu = PersistentEventFactory.createFromRawEvent(event, roomVersion);
 
@@ -218,8 +237,15 @@ export class EventService {
 		);
 	}
 
-	private async validateEvent(event: Pdu): Promise<void> {
-		const roomVersion = await this.stateService.getRoomVersion(event.room_id);
+	private async validateEvent(event: Pdu, roomId: RoomID): Promise<void> {
+		// rejecting an oversized PDU must cost the same as rejecting a small one, so its bounds are
+		// checked before anything whose cost grows with its contents
+		const boundsErrors = this.validateEventBounds(event);
+		if (boundsErrors.length > 0) {
+			throw new Error(`M_INVALID_EVENT: ${boundsErrors.join('; ')}`);
+		}
+
+		const roomVersion = await this.stateService.getRoomVersion(roomId);
 
 		if (event.type === 'm.room.member' && event.content.membership === 'invite' && 'third_party_invite' in event.content) {
 			throw new Error('Third party invites are not supported');
@@ -234,10 +260,15 @@ export class EventService {
 
 		const validationResult = eventSchema.safeParse(event);
 		if (!validationResult.success) {
-			const formattedErrors = JSON.stringify(validationResult.error.format());
+			const { issues } = validationResult.error;
 			this.logger.error({
 				msg: 'Event failed schema validation',
-				formattedErrors,
+				issueCount: issues.length,
+				issues: issues.slice(0, MAX_LOGGED_SCHEMA_ISSUES).map(({ code, path, message }) => ({
+					code,
+					path: path.map(String).join('.'),
+					message,
+				})),
 			});
 
 			throw new Error('M_SCHEMA_VALIDATION_FAILED');
@@ -402,45 +433,69 @@ export class EventService {
 		}
 	}
 
+	private validateEventBounds(event: Pdu): string[] {
+		const errors: string[] = [];
+
+		// an excessive number of prev_events or auth_events could cause a huge state resolution
+		// or cascade of event fetches
+		if (Array.isArray(event.prev_events) && event.prev_events.length > MAX_PREV_EVENTS) {
+			errors.push(`Event must not have more than ${MAX_PREV_EVENTS} prev_events`);
+		}
+		if (Array.isArray(event.auth_events) && event.auth_events.length > MAX_AUTH_EVENTS) {
+			errors.push(`Event must not have more than ${MAX_AUTH_EVENTS} auth_events`);
+		}
+
+		// the size is only worth measuring once the arrays are known to be small
+		if (errors.length === 0 && Buffer.byteLength(encodeCanonicalJson(event)) > MAX_PDU_SIZE) {
+			errors.push(`Event must not be larger than ${MAX_PDU_SIZE} bytes`);
+		}
+
+		return errors;
+	}
+
 	private validateEventByType(event: Pdu): string[] {
 		const errors: string[] = [];
 
 		if (event.type !== 'm.room.create') {
-			if (!event.prev_events || !Array.isArray(event.prev_events) || event.prev_events.length === 0) {
+			if (!Array.isArray(event.prev_events) || event.prev_events.length === 0) {
 				errors.push('Event must reference previous events (prev_events)');
+			} else if (new Set(event.prev_events).size !== event.prev_events.length) {
+				// the event id is hashed over de-duplicated lists, so such an event could never get its sender's id
+				errors.push('Event must not list duplicate prev_events');
 			}
-
-			// checks it doesn't have an excessive number of prev_events or auth_events,
-			// which could cause a huge state resolution or cascade of event fetches
-			// https://github.com/element-hq/synapse/blob/19fe3f001ed0aff5a5f136e440ae53c04340be88/synapse/handlers/federation_event.py#L2359
-			if (event.prev_events.length > 20) {
-				errors.push('Event must not have more than 20 prev_events');
-			}
-			if (event.auth_events.length > 10) {
-				errors.push('Event must not have more than 10 auth_events');
+			// the schema leaves auth_events optional, but an empty list is valid (a v12 creator's first join)
+			if (!Array.isArray(event.auth_events)) {
+				errors.push('Event must list its auth_events');
+			} else if (new Set(event.auth_events).size !== event.auth_events.length) {
+				errors.push('Event must not list duplicate auth_events');
 			}
 		} else {
 			if (event.prev_events && event.prev_events.length > 0) {
 				errors.push('Create event must not have prev_events');
 			}
 
-			if (event.room_id && event.sender) {
+			if (event.auth_events && event.auth_events.length > 0) {
+				errors.push('Create event must not have auth_events');
+			}
+
+			const roomVersion = event.content?.room_version;
+			if (!roomVersion) {
+				errors.push('Create event must specify a room_version');
+			} else if (!PersistentEventFactory.isSupportedRoomVersion(roomVersion)) {
+				errors.push(`Unsupported room version: ${roomVersion}`);
+			} else if (PersistentEventFactory.getCapabilities(roomVersion).roomIdFormat === 'create-event-hash') {
+				if (event.room_id !== undefined) {
+					errors.push(`Create event must not have a room_id in room version ${roomVersion}`);
+				}
+			} else if (!event.room_id) {
+				errors.push('Create event must have a room_id');
+			} else if (event.sender) {
 				const roomDomain = this.extractDomain(event.room_id);
 				const senderDomain = this.extractDomain(event.sender);
 
 				if (roomDomain !== senderDomain) {
 					errors.push(`Room ID domain (${roomDomain}) does not match sender domain (${senderDomain})`);
 				}
-			}
-
-			if (event.auth_events && event.auth_events.length > 0) {
-				errors.push('Create event must not have auth_events');
-			}
-
-			if (!event.content || !event.content.room_version) {
-				errors.push('Create event must specify a room_version');
-			} else if (!PersistentEventFactory.isSupportedRoomVersion(event.content.room_version)) {
-				errors.push(`Unsupported room version: ${event.content.room_version}`);
 			}
 		}
 
@@ -558,27 +613,6 @@ export class EventService {
 		await this.eventRepository.redactEvent(eventIdToRedact, redactedEvent as typeof eventToRedact.event);
 
 		this.logger.info(`Successfully redacted event ${eventIdToRedact}`);
-	}
-
-	async checkUserPermission(powerLevelsEventId: EventID, userId: string, actionType: PduType): Promise<boolean> {
-		const powerLevelsEvent = await this.eventRepository.findById(powerLevelsEventId);
-		if (!powerLevelsEvent) {
-			this.logger.warn(`Power levels event ${powerLevelsEventId} not found`);
-			return false;
-		}
-
-		const powerLevelsContent = powerLevelsEvent.event.content as RoomPowerLevelsEvent['content'];
-		const userPowerLevel = powerLevelsContent.users?.[userId] ?? powerLevelsContent.users_default ?? 0;
-
-		let requiredPowerLevel = powerLevelsContent.events?.[actionType];
-		if (requiredPowerLevel === undefined) {
-			requiredPowerLevel = powerLevelsContent.events_default ?? 0;
-		}
-
-		this.logger.debug(
-			`Permission check for ${userId} to send ${actionType}: UserLevel=${userPowerLevel}, RequiredLevel=${requiredPowerLevel}`,
-		);
-		return userPowerLevel >= requiredPowerLevel;
 	}
 
 	async processOldStagedEvents() {
@@ -773,9 +807,13 @@ export class EventService {
 	}
 
 	// single entry point for the staging-area hot path: authorize/persist the
-	// event through the state graph, then notify listeners
-	async authorizeAndPersist(event: PersistentEventBase): Promise<void> {
+	// event through the state graph, then notify listeners. Without `receivedAt`
+	// the event is never sticky
+	async authorizeAndPersist(event: PersistentEventBase, receivedAt?: number): Promise<void> {
 		await this.stateService.handlePdu(event);
-		await this.eventNotifierService.notify(event);
+		const stickyExpiresAt = receivedAt === undefined ? undefined : await this.stickyEventService.markSticky(event, receivedAt);
+		await this.stickyEventService.endStickinessOfRedacted(event);
+		await this.eventNotifierService.notify(event, stickyExpiresAt === undefined ? {} : { sticky: { expiresAt: stickyExpiresAt } });
+		void this.stickyEventService.catchUpIfNewServer(event);
 	}
 }

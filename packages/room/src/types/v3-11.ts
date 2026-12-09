@@ -2,6 +2,7 @@ import * as z from 'zod';
 
 import type { PduForType } from './_common';
 import { eventIdSchema, roomIdSchema, userIdSchema } from './_common';
+import { SUPPORTED_ROOM_VERSIONS } from '../manager/type';
 
 // Copied from: https://github.com/element-hq/synapse/blob/2277df2a1eb685f85040ef98fa21d41aa4cdd389/synapse/api/constants.py#L103-L141
 
@@ -117,11 +118,15 @@ export const PduCreateEventContentSchema = z.object({
 		})
 		.optional(),
 	'room_version': z
-		.enum(['1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11'])
+		.enum(['1', '2', ...SUPPORTED_ROOM_VERSIONS])
 		.describe(" The version of the room. Defaults to '1' if the key does not exist.")
 		.optional()
 		.default('1'),
 	'type': z.string().describe('The type of the event.').optional(),
+	'additional_creators': z
+		.array(z.string())
+		.describe('Users, beyond the sender, who are room creators. Only meaningful from room version 12.')
+		.optional(),
 });
 
 export type PduCreateEventContent = z.infer<typeof PduCreateEventContentSchema>;
@@ -461,6 +466,8 @@ export const PduNoContentEmptyStateKeyStateEventSchema = {
 
 export const EventPduTypeRoomCreate = z.object({
 	...PduNoContentEmptyStateKeyStateEventSchema,
+	// absent on a v12+ create event
+	room_id: roomIdSchema.optional(),
 	type: z.literal('m.room.create'),
 	content: PduCreateEventContentSchema,
 });
@@ -628,5 +635,18 @@ export const PduTimelineSchema = z.discriminatedUnion('type', [
 export const PduSchema = z.discriminatedUnion('type', [...PduTimelineSchema.options, ...PduStateEventSchema.options]);
 
 export type Pdu = z.infer<typeof PduSchema>;
+
+const PduCommonFieldsSchema = z.object(PduNoContentTimelineEventSchema);
+
+// a pdu of any type, including the ones this package has no schema for (custom and
+// unstable types): only the fields every pdu carries are typed, any other is kept as is
+export type AnyPdu = Omit<z.infer<typeof PduCommonFieldsSchema>, 'room_id'> & {
+	// absent on a v12+ create event
+	room_id?: z.infer<typeof roomIdSchema>;
+	type: string;
+	content: Record<string, unknown>;
+	state_key?: string;
+	[key: string]: unknown;
+};
 
 export type PduContent<T extends PduType = PduType> = PduForType<T>['content'];

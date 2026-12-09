@@ -6,6 +6,7 @@ import { EventEmitterService } from './event-emitter.service';
 import { EventService } from './event.service';
 import { FederationService } from './federation.service';
 import { StateService } from './state.service';
+import { StickyEventService } from './sticky-event.service';
 
 @singleton()
 export class SendJoinService {
@@ -15,6 +16,7 @@ export class SendJoinService {
 		private readonly stateService: StateService,
 		private readonly configService: ConfigService,
 		private readonly federationService: FederationService,
+		private readonly stickyEventService: StickyEventService,
 	) {}
 
 	async sendJoin(roomId: RoomID, eventId: EventID, event: PduForType<'m.room.member'>) {
@@ -41,24 +43,37 @@ export class SendJoinService {
 
 		// accepted? allow other servers to start processing already
 		void this.federationService.sendEventToAllServersInRoom(joinEvent);
+		void this.stickyEventService.catchUpIfNewServer(joinEvent, state);
 
 		const { configService } = this;
 
 		const origin = configService.serverName;
 
-		const authChain = [];
+		const authChain = new Set<EventID>();
 
 		for await (const event of state.values()) {
-			const authEvents = await getAuthChain(event, stateService._getStore(roomVersion));
-			authChain.push(...authEvents);
+			for (const authEventId of await getAuthChain(event, stateService._getStore(roomVersion))) {
+				authChain.add(authEventId);
+			}
 		}
 
-		const authChainEvents = await this.eventService.getEventsByIds(authChain);
+		// from v12 no event lists the create event as an auth event, so no auth chain reaches it
+		const createEventId = joinEvent.getCreateEventId();
+		if (createEventId) {
+			authChain.add(createEventId);
+		}
+
+		const authChainEvents = await this.eventService.getEventsByIds([...authChain]);
 
 		const signedJoinEvent = await stateService.signEvent(joinEvent);
 
 		await this.emitterService.emit('homeserver.matrix.membership', {
 			event_id: eventId,
+			event: signedJoinEvent.event,
+		});
+		await this.emitterService.emit('homeserver.matrix.event', {
+			event_id: eventId,
+			room_id: roomId,
 			event: signedJoinEvent.event,
 		});
 

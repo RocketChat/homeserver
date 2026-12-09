@@ -1,10 +1,11 @@
 import { createLogger } from '@rocket.chat/federation-core';
-import type { EventID, Pdu } from '@rocket.chat/federation-room';
-import { PersistentEventFactory, RoomState } from '@rocket.chat/federation-room';
+import type { PersistentEventBase, UserID } from '@rocket.chat/federation-room';
+import { RoomState } from '@rocket.chat/federation-room';
 import { singleton } from 'tsyringe';
 
 import { EventEmitterService } from './event-emitter.service';
 import { StateService } from './state.service';
+import { findAllowedRedactionTarget, isNotifiableEdit } from '../utils/event-relations';
 
 @singleton()
 export class EventNotifierService {
@@ -12,11 +13,8 @@ export class EventNotifierService {
 
 	constructor(private readonly eventEmitterService: EventEmitterService, private readonly stateService: StateService) {}
 
-	async notify(event: { eventId: EventID; event: Pdu }) {
-		const {
-			eventId,
-			event: { room_id: roomId },
-		} = event;
+	async notify(event: PersistentEventBase, { sticky }: { sticky?: { expiresAt: number } } = {}) {
+		const { eventId, roomId } = event;
 
 		this.logger.debug(`Notifying clients about event ${eventId}`);
 
@@ -24,10 +22,15 @@ export class EventNotifierService {
 			case event.event.type === 'm.room.create':
 				await this.eventEmitterService.emit('homeserver.matrix.room.create', {
 					event_id: eventId,
+					room_id: roomId,
 					event: event.event,
 				});
 				break;
 			case event.event.type === 'm.room.message':
+				if (!(await isNotifiableEdit(event, this.stateService))) {
+					this.logger.warn({ eventId, sender: event.event.sender }, 'ignoring invalid replacement event');
+					return;
+				}
 				await this.eventEmitterService.emit('homeserver.matrix.message', {
 					event_id: eventId,
 					event: event.event,
@@ -40,6 +43,10 @@ export class EventNotifierService {
 				});
 				break;
 			case event.event.type === 'm.room.encrypted':
+				if (!(await isNotifiableEdit(event, this.stateService))) {
+					this.logger.warn({ eventId, sender: event.event.sender }, 'ignoring invalid replacement event');
+					return;
+				}
 				await this.eventEmitterService.emit('homeserver.matrix.encrypted', {
 					event_id: eventId,
 					event: event.event,
@@ -53,12 +60,16 @@ export class EventNotifierService {
 				break;
 			}
 			case event.event.type === 'm.room.redaction': {
-				const roomVersion = await this.stateService.getRoomVersion(event.event.room_id);
+				const redacts = await findAllowedRedactionTarget(event, this.stateService);
+				if (!redacts) {
+					this.logger.warn({ eventId, sender: event.event.sender }, 'ignoring unauthorized redaction');
+					return;
+				}
 
 				await this.eventEmitterService.emit('homeserver.matrix.redaction', {
 					event_id: eventId,
 					event: event.event,
-					redacts: PersistentEventFactory.createFromRawEvent(event.event, roomVersion).getRedacts(),
+					redacts,
 				});
 				break;
 			}
@@ -120,15 +131,15 @@ export class EventNotifierService {
 
 				if (!changedUserPowers) {
 					this.logger.debug('No changed user powers, resetting all powers');
-					// everyone set to "user" except for the owner
-					const owner = oldRoomState.creator;
+					// everyone set to "user" except for the owners
+					const owners = oldRoomState.creators;
 					if (!oldPowerLevels) {
 						this.logger.debug('No current power levels, skipping');
 						break;
 					}
 
 					for await (const userId of Object.keys(oldPowerLevels)) {
-						if (userId === owner) {
+						if (owners.has(userId as UserID)) {
 							continue;
 						}
 
@@ -208,8 +219,15 @@ export class EventNotifierService {
 				break;
 			}
 			default:
-				this.logger.warn(`Unknown event type: ${event.event.type} for emitterService for now`);
+				this.logger.debug(`No typed notification for event type ${event.event.type}`);
 				break;
 		}
+
+		await this.eventEmitterService.emit('homeserver.matrix.event', {
+			event_id: eventId,
+			room_id: roomId,
+			event: event.event,
+			...(sticky && { sticky }),
+		});
 	}
 }

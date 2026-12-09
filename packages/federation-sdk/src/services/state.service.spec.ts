@@ -19,7 +19,7 @@ import { type WithId } from 'mongodb';
 import { type ConfigService } from './config.service';
 import { DatabaseConnectionService } from './database-connection.service';
 import type { EventNotifierService } from './event-notifier.service';
-import { StateService, UnknownRoomError } from './state.service';
+import { MissingAuthorizationEventsError, StateService, UnknownRoomError } from './state.service';
 import { EventRepository } from '../repositories/event.repository';
 import { StateGraphRepository } from '../repositories/state-graph.repository';
 import type { StateGraphStore } from '../repositories/state-graph.repository';
@@ -992,6 +992,30 @@ describe('StateService', async () => {
 		expect(membershipEvent.rejectCode).toBe(RejectCodes.AuthError);
 	});
 
+	it('08b should keep rejecting a join stored as rejected when it is handled again', async () => {
+		const { roomCreateEvent } = await createRoom('invite');
+		const newUser = '@bob:example.com' as room.UserID;
+		const roomVersion = roomCreateEvent.getContent<PduCreateEventContent>().room_version;
+		const membershipEvent = await stateService.buildEvent<'m.room.member'>(
+			{
+				type: 'm.room.member',
+				room_id: roomCreateEvent.roomId,
+				sender: newUser,
+				state_key: newUser,
+				content: { membership: 'join' },
+				...getDefaultFields(),
+			},
+			roomVersion,
+		);
+		await expect(stateService.handlePdu(membershipEvent)).rejects.toThrow();
+
+		const again = PersistentEventFactory.createFromRawEvent(membershipEvent.event, roomVersion);
+
+		await expect(stateService.handlePdu(again)).rejects.toBeInstanceOf(room.StateResolverAuthorizationError);
+		expect(again.rejected).toBeTrue();
+		expect(again.rejectCode).toBe(RejectCodes.AuthError);
+	});
+
 	it('09 should allow joining if invited in invite only room', async () => {
 		const { roomCreateEvent } = await createRoom('invite');
 		const newUser = '@bob:example.com' as room.UserID;
@@ -1004,6 +1028,40 @@ describe('StateService', async () => {
 
 		const state = await stateService.getLatestRoomState2(roomCreateEvent.roomId);
 		expect(state.isUserInRoom(newUser)).toBe(true);
+	});
+
+	it('09b should postpone, not reject, a join whose auth events are not stored yet', async () => {
+		const { roomCreateEvent, joinRuleEvent } = await createRoom('invite');
+		const newUser = '@bob:example.com' as room.UserID;
+
+		await inviteUser(roomCreateEvent.roomId, newUser, roomCreateEvent.getCreator());
+
+		const membershipEvent = await stateService.buildEvent<'m.room.member'>(
+			{
+				type: 'm.room.member',
+				room_id: roomCreateEvent.roomId,
+				sender: newUser,
+				state_key: newUser,
+				content: { membership: 'join' },
+				...getDefaultFields(),
+			},
+			roomCreateEvent.version,
+		);
+		expect(membershipEvent.getAuthEventIds()).toContain(joinRuleEvent.eventId);
+
+		// the join rules are still being written by another flow, like send_join's initial state
+		const joinRuleRecord = await eventCollection.findOne({ _id: joinRuleEvent.eventId });
+		await eventCollection.deleteOne({ _id: joinRuleEvent.eventId });
+
+		await expect(stateService.handlePdu(membershipEvent)).rejects.toBeInstanceOf(MissingAuthorizationEventsError);
+		expect(membershipEvent.rejected).toBeFalse();
+		expect(await eventRepository.findById(membershipEvent.eventId)).toBeNull();
+
+		await eventCollection.insertOne(joinRuleRecord!);
+
+		await stateService.handlePdu(membershipEvent);
+
+		expect((await stateService.getLatestRoomState2(roomCreateEvent.roomId)).isUserInRoom(newUser)).toBeTrue();
 	});
 
 	it('10 should not allow joining if banned', async () => {
@@ -1477,6 +1535,52 @@ describe('StateService', async () => {
 		expect(servers4.has('example.com')).toBe(true);
 		expect(servers4.has('remote.com')).toBe(true);
 		expect(servers4.size).toBe(2);
+	});
+
+	it('should tell whether a user is joined to a room', async () => {
+		const { roomCreateEvent } = await createRoom('invite');
+		const { roomId } = roomCreateEvent;
+		const creator = roomCreateEvent.getCreator() as room.UserID;
+
+		const bob = '@bob:example.com' as room.UserID;
+		const remoteUser = '@alice:remote.com' as room.UserID;
+
+		expect(await stateService.isUserJoined(roomId, creator)).toBe(true);
+		expect(await stateService.isUserJoined(roomId, bob)).toBe(false);
+
+		await inviteUser(roomId, bob, creator);
+		expect(await stateService.isUserJoined(roomId, bob)).toBe(false);
+
+		await joinUser(roomId, bob);
+		expect(await stateService.isUserJoined(roomId, bob)).toBe(true);
+
+		await leaveUser(roomId, bob);
+		expect(await stateService.isUserJoined(roomId, bob)).toBe(false);
+
+		await inviteUser(roomId, remoteUser, creator);
+		await joinUser(roomId, remoteUser);
+		expect(await stateService.isUserJoined(roomId, remoteUser)).toBe(true);
+	});
+
+	it('should tell nobody is joined to an unknown room', async () => {
+		expect(await stateService.isUserJoined('!unknown:example.com' as RoomID, '@alice:example.com' as room.UserID)).toBe(false);
+	});
+
+	it('should list the servers with users joined to a room', async () => {
+		const { roomCreateEvent } = await createRoom('public');
+		const { roomId } = roomCreateEvent;
+
+		expect(await stateService.getJoinedServers(roomId)).toEqual(['example.com']);
+
+		await joinUser(roomId, '@alice:remote.com');
+		expect((await stateService.getJoinedServers(roomId)).sort()).toEqual(['example.com', 'remote.com']);
+
+		await leaveUser(roomId, '@alice:remote.com');
+		expect(await stateService.getJoinedServers(roomId)).toEqual(['example.com']);
+	});
+
+	it('should list no servers for an unknown room', async () => {
+		expect(await stateService.getJoinedServers('!unknown:example.com' as RoomID)).toEqual([]);
 	});
 
 	it('should allow previously rejected events through multiple state resolutions', async () => {
@@ -2059,6 +2163,30 @@ describe('StateService', async () => {
 		expect(newPduIds).toStrictEqual(expectedAfterMessageSent.pdu_ids);
 	});
 
+	it('does not persist an event whose auth events are unknown', async () => {
+		const { roomCreateEvent } = await createRoom('public');
+		const { roomId } = roomCreateEvent;
+		const version = roomCreateEvent.getContent().room_version;
+
+		const built = await stateService.buildEvent<'m.room.message'>(
+			{
+				type: 'm.room.message',
+				sender: roomCreateEvent.sender,
+				content: { msgtype: 'm.text', body: 'hello world' },
+				room_id: roomId,
+				...getDefaultFields(),
+			},
+			version,
+		);
+		const message = PersistentEventFactory.createFromRawEvent<'m.room.message'>(
+			{ ...built.event, auth_events: [...built.event.auth_events, '$unknown' as room.EventID] },
+			version,
+		);
+
+		await expect(stateService.handlePdu(message)).rejects.toBeInstanceOf(MissingAuthorizationEventsError);
+		expect(await stateService.getEvent(message.eventId)).toBeNull();
+	});
+
 	it('should handle concurrent joins fairly and build correct final state', async () => {
 		const users = [];
 		for (let i = 0; i < 20; i++) {
@@ -2329,6 +2457,111 @@ describe('StateService', async () => {
 			expect(servers.has('server2.com')).toBe(true);
 			expect(servers.has('server3.com')).toBe(true);
 			expect(servers.size).toBe(4);
+		});
+	});
+
+	describe('room v12', () => {
+		const alice = '@alice:remote.com' as room.UserID;
+
+		// the room as a v12 resident server would describe it in a send_join response
+		function remoteV12Room() {
+			const create = PersistentEventFactory.newCreateEvent(alice, '12');
+			const { roomId } = create;
+
+			const event = <T extends room.PduType>(
+				type: T,
+				content: Record<string, unknown>,
+				depth: number,
+				prev: PersistentEventBase,
+				auth: PersistentEventBase[],
+				stateKey = '',
+			) =>
+				PersistentEventFactory.createFromRawEvent<T>(
+					{
+						type,
+						room_id: roomId,
+						sender: alice,
+						state_key: stateKey,
+						content,
+						origin_server_ts: depth,
+						depth,
+						prev_events: [prev.eventId],
+						auth_events: auth.map((e) => e.eventId),
+					} as never,
+					'12',
+				);
+
+			const join = event('m.room.member', { membership: 'join' }, 2, create, [], alice);
+			const powerLevels = event('m.room.power_levels', { users: {}, users_default: 0 }, 3, join, [join]);
+			const joinRules = event('m.room.join_rules', { join_rule: 'public' }, 4, powerLevels, [powerLevels, join]);
+
+			return { create, roomId, join, powerLevels, joinRules };
+		}
+
+		it('saves a send_join state whose auth chain never reaches the create event', async () => {
+			const { create, roomId, join, powerLevels, joinRules } = remoteV12Room();
+
+			const stateId = await stateService.processInitialState(
+				[create, join, powerLevels, joinRules].map((e) => e.event as room.Pdu),
+				[join, powerLevels].map((e) => e.event as room.Pdu),
+				notifierStub,
+			);
+
+			expect(stateId).toBeString();
+			expect(await stateService.getRoomVersion(roomId)).toBe('12');
+
+			const state = await stateService.getLatestRoomState(roomId);
+			expect(state.get('m.room.create:')?.eventId).toBe(create.eventId);
+			expect(state.get('m.room.join_rules:')?.eventId).toBe(joinRules.eventId);
+		});
+
+		it('refuses a send_join state without any create event', async () => {
+			const { join, powerLevels, joinRules } = remoteV12Room();
+
+			await expect(
+				stateService.processInitialState(
+					[join, powerLevels, joinRules].map((e) => e.event as room.Pdu),
+					[join, powerLevels].map((e) => e.event as room.Pdu),
+					notifierStub,
+				),
+			).rejects.toThrow('No create event found');
+		});
+
+		it('refuses a send_join state whose create event fails authorization', async () => {
+			const create = PersistentEventFactory.newCreateEvent(alice, '12', { additionalCreators: ['@bob:bad host' as room.UserID] });
+
+			await expect(stateService.processInitialState([create.event as room.Pdu], [], notifierStub)).rejects.toThrow(
+				room.StateResolverAuthorizationError,
+			);
+			expect(await eventCollection.countDocuments()).toBe(0);
+		});
+
+		it('refuses a send_join state whose create event lists auth_events', async () => {
+			const { join } = remoteV12Room();
+			const create = PersistentEventFactory.createFromRawEvent(
+				{ ...PersistentEventFactory.newCreateEvent(alice, '12').event, auth_events: [join.eventId] },
+				'12',
+			);
+
+			await expect(stateService.processInitialState([create.event as room.Pdu], [], notifierStub)).rejects.toThrow(
+				room.StateResolverAuthorizationError,
+			);
+			expect(await eventCollection.countDocuments()).toBe(0);
+		});
+
+		it('reports the creator server as the origin of a v12 room it holds', async () => {
+			const { create, roomId, join, powerLevels, joinRules } = remoteV12Room();
+
+			expect(await stateService.getRoomOriginServer(roomId)).toBeUndefined();
+
+			await stateService.processInitialState(
+				[create, join, powerLevels, joinRules].map((e) => e.event as room.Pdu),
+				[join, powerLevels].map((e) => e.event as room.Pdu),
+				notifierStub,
+			);
+
+			expect(await stateService.getRoomOriginServer(roomId)).toBe('remote.com');
+			expect(await stateService.getRoomOriginServer('!abc:legacy.com' as RoomID)).toBe('legacy.com');
 		});
 	});
 });

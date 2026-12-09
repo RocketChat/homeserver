@@ -1,9 +1,9 @@
 import { SigningKey, createLogger, generateKeyPairsFromString, toUnpaddedBase64 } from '@rocket.chat/federation-core';
-import { PersistentEventFactory, type RoomVersion3To11 } from '@rocket.chat/federation-room';
+import { PersistentEventFactory, type SupportedRoomVersion } from '@rocket.chat/federation-room';
 import { singleton } from 'tsyringe';
 import * as z from 'zod';
 
-const DEFAULT_ROOM_VERSION: RoomVersion3To11 = '10';
+const DEFAULT_ROOM_VERSION: SupportedRoomVersion = '11';
 
 export interface AppConfig {
 	serverName: string;
@@ -36,7 +36,9 @@ export interface AppConfig {
 	userCheckTimeoutMs?: number;
 	networkCheckTimeoutMs?: number;
 	// version of rooms created locally; rooms joined over federation keep their own
-	defaultRoomVersion?: RoomVersion3To11;
+	defaultRoomVersion?: SupportedRoomVersion;
+	// MSC4354 is unstable, so sticky events are off unless enabled
+	enableStickyEvents?: boolean;
 }
 
 export const AppConfigSchema = z.object({
@@ -73,6 +75,7 @@ export const AppConfigSchema = z.object({
 		.string()
 		.refine((version) => PersistentEventFactory.isSupportedRoomVersion(version), 'Default room version is not supported')
 		.optional(),
+	enableStickyEvents: z.boolean().optional(),
 });
 
 @singleton()
@@ -114,8 +117,12 @@ export class ConfigService {
 		return this.config.instanceId;
 	}
 
-	get defaultRoomVersion(): RoomVersion3To11 {
+	get defaultRoomVersion(): SupportedRoomVersion {
 		return this.config.defaultRoomVersion ?? DEFAULT_ROOM_VERSION;
+	}
+
+	get stickyEventsEnabled(): boolean {
+		return this.config.enableStickyEvents === true;
 	}
 
 	getConfig<K extends keyof AppConfig>(config: K): AppConfig[K] {

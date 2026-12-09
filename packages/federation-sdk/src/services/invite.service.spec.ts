@@ -523,6 +523,45 @@ describe('InviteService', async () => {
 			expect(storedEvent!.outlier).toBe(true);
 		});
 
+		it('should notify the invite both as a membership change and generically', async () => {
+			const remoteCreator = '@alice:remote.server.com' as room.UserID;
+			const localUser = `@johnny:${localServerName}` as room.UserID;
+
+			const inviteEventInstance = PersistentEventFactory.createFromRawEvent<'m.room.member'>(
+				{
+					type: 'm.room.member',
+					content: { membership: 'invite' as const },
+					room_id: '!unknown-room:remote.server.com' as room.RoomID,
+					state_key: localUser,
+					sender: remoteCreator,
+					auth_events: [],
+					prev_events: ['$some-event:remote.server.com' as EventID],
+					depth: 5,
+					origin_server_ts: Date.now(),
+					unsigned: {},
+				},
+				'10',
+			);
+
+			const emitSpy = spyOn(emitterService, 'emit');
+
+			try {
+				await inviteService.processInvite(inviteEventInstance.event, inviteEventInstance.eventId, '10', [
+					{
+						content: { join_rule: 'invite' },
+						sender: remoteCreator,
+						state_key: '',
+						type: 'm.room.join_rules',
+					},
+				] as any);
+
+				expect(emitSpy.mock.calls.map(([name]) => name)).toEqual(['homeserver.matrix.membership', 'homeserver.matrix.event']);
+				expect(emitSpy.mock.calls[1][1]).toEqual({ ...emitSpy.mock.calls[0][1], room_id: '!unknown-room:remote.server.com' });
+			} finally {
+				emitSpy.mockRestore();
+			}
+		});
+
 		it('should store as outlier when prev_events exist but are themselves outliers (empty stateId)', async () => {
 			const remoteServer = 'remote.server.com';
 			const remoteCreator = `@alice:${remoteServer}` as room.UserID;
@@ -547,7 +586,7 @@ describe('InviteService', async () => {
 				roomVersion,
 			);
 			const outlierEventId = outlierWrapped.eventId;
-			await eventRepository.insertOutlierEvent(outlierEventId, outlierWrapped.event, remoteServer);
+			await eventRepository.insertOutlierEvent(outlierWrapped.roomId, outlierEventId, outlierWrapped.event, remoteServer);
 
 			// 3. Build re-invite referencing the outlier as prev_event
 			const latestEvents = await eventRepository.findLatestEvents(roomId);
@@ -707,6 +746,139 @@ describe('InviteService', async () => {
 			const storedEvent = await eventRepository.findById(reInviteEventInstance.eventId);
 			expect(storedEvent).not.toBeNull();
 			expect(storedEvent!.outlier).toBe(true);
+		});
+	});
+
+	describe('processInvite - invite_room_state', () => {
+		it('keeps invite_room_state when the invite PDU arrives without unsigned', async () => {
+			const remoteCreator = '@alice:remote.server.com' as room.UserID;
+			const localUser = `@johnny:${localServerName}` as room.UserID;
+
+			const inviteEventInstance = PersistentEventFactory.createFromRawEvent<'m.room.member'>(
+				{
+					type: 'm.room.member',
+					content: { membership: 'invite' as const },
+					room_id: '!unknown-room:remote.server.com' as room.RoomID,
+					state_key: localUser,
+					sender: remoteCreator,
+					auth_events: [],
+					prev_events: ['$some-event:remote.server.com' as EventID],
+					depth: 5,
+					origin_server_ts: Date.now(),
+				},
+				'10',
+			);
+
+			// some servers, like tuwunel, omit unsigned on a first invite
+			const { unsigned: _, ...wireEvent } = inviteEventInstance.event;
+
+			const strippedState = [
+				{ content: { join_rule: 'invite' }, sender: remoteCreator, state_key: '', type: 'm.room.join_rules' },
+				{ content: { name: 'a room' }, sender: remoteCreator, state_key: '', type: 'm.room.name' },
+			];
+
+			const emitSpy = spyOn(emitterService, 'emit');
+
+			await inviteService.processInvite(wireEvent as any, inviteEventInstance.eventId, '10', strippedState as any);
+
+			const storedEvent = await eventRepository.findById(inviteEventInstance.eventId);
+			expect(storedEvent?.event.unsigned?.invite_room_state).toEqual(strippedState);
+
+			expect(emitSpy).toHaveBeenCalledWith('homeserver.matrix.membership', {
+				event_id: inviteEventInstance.eventId,
+				event: expect.objectContaining({ unsigned: expect.objectContaining({ invite_room_state: strippedState }) }),
+			});
+
+			emitSpy.mockRestore();
+		});
+	});
+
+	describe('processInvite - room hosted locally', () => {
+		const localCreator = `@alice:${localServerName}` as room.UserID;
+
+		const buildInvite = async (roomId: room.RoomID, roomVersion: RoomVersion, invitee: room.UserID) =>
+			stateService.buildEvent<'m.room.member'>(
+				{
+					type: 'm.room.member',
+					room_id: roomId,
+					sender: localCreator,
+					state_key: invitee,
+					content: { membership: 'invite' },
+					...getDefaultFields(),
+				},
+				roomVersion,
+			);
+
+		it('signs an invite to a local user before persisting it', async () => {
+			const { roomCreateEvent, roomVersion } = await createRoom('public', localCreator);
+			const { roomId } = roomCreateEvent;
+
+			const invite = await buildInvite(roomId, roomVersion, `@bob:${localServerName}` as room.UserID);
+
+			const signEvent = spyOn(stateService, 'signEvent');
+			const handlePdu = spyOn(stateService, 'handlePdu');
+
+			await inviteService.processInvite(invite.event, invite.eventId, roomVersion, []);
+
+			expect(signEvent).toHaveBeenCalledTimes(1);
+			expect(signEvent.mock.invocationCallOrder[0]).toBeLessThan(handlePdu.mock.invocationCallOrder[0]);
+
+			signEvent.mockRestore();
+			handlePdu.mockRestore();
+		});
+
+		it('refuses an invite for a user of another server', async () => {
+			const { roomCreateEvent, roomVersion } = await createRoom('public', localCreator);
+			const { roomId } = roomCreateEvent;
+
+			const invite = await buildInvite(roomId, roomVersion, '@dave:elsewhere.com' as room.UserID);
+
+			await expect(inviteService.processInvite(invite.event, invite.eventId, roomVersion, [])).rejects.toThrow('Cannot sign invite');
+			expect(await eventRepository.findById(invite.eventId)).toBeNull();
+		});
+	});
+
+	describe('processInvite - room v12', () => {
+		it('stores an invite to a remote v12 room as an outlier findable by room id', async () => {
+			const remoteServer = 'remote.server.com';
+			const remoteCreator = `@alice:${remoteServer}` as room.UserID;
+			const localUser = `@johnny:${localServerName}` as room.UserID;
+
+			// a room we know nothing about: its id names no server, only the invite's sender does
+			const remoteCreate = PersistentEventFactory.newCreateEvent(remoteCreator, '12');
+			const { roomId } = remoteCreate;
+
+			const inviteEventInstance = PersistentEventFactory.createFromRawEvent<'m.room.member'>(
+				{
+					type: 'm.room.member',
+					content: { membership: 'invite' as const },
+					room_id: roomId,
+					state_key: localUser,
+					sender: remoteCreator,
+					auth_events: [],
+					prev_events: [remoteCreate.eventId],
+					depth: 5,
+					origin_server_ts: Date.now(),
+					unsigned: {},
+				},
+				'12',
+			);
+
+			const result = await inviteService.processInvite(inviteEventInstance.event, inviteEventInstance.eventId, '12', [
+				{ content: { join_rule: 'invite' }, sender: remoteCreator, state_key: '', type: 'm.room.join_rules' },
+			] as any);
+
+			expect(result.eventId).toBe(inviteEventInstance.eventId);
+
+			const storedEvent = await eventRepository.findById(inviteEventInstance.eventId);
+			expect(storedEvent?.outlier).toBe(true);
+			expect(storedEvent?.roomId).toBe(roomId);
+			// recorded as coming from the inviting server, the room id names none
+			expect(storedEvent?.origin).toBe(remoteServer);
+
+			// what joinUser relies on to find a server to join a v12 room through
+			const invite = await eventRepository.findInviteEventsByRoomIdAndUserId(roomId, localUser);
+			expect(invite?._id).toBe(inviteEventInstance.eventId);
 		});
 	});
 });
