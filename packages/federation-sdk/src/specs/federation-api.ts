@@ -47,6 +47,8 @@ export const FederationEndpoints = {
 	// User and profile data
 	queryProfile: (_userId: string) => '/_matrix/federation/v1/query/profile',
 	userDevices: (userId: string) => `/_matrix/federation/v1/user/devices/${userId}`,
+	queryKeys: '/_matrix/federation/v1/user/keys/query',
+	claimKeys: '/_matrix/federation/v1/user/keys/claim',
 
 	// Public room directory
 	publicRooms: '/_matrix/federation/v1/publicRooms',

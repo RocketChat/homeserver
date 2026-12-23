@@ -7,13 +7,15 @@ import {
 	TransactionSenderService,
 } from '@rocket.chat/appservice';
 import type { EventStore } from '@rocket.chat/federation-core';
-import type { PduForType, PduType, RoomID, UserID } from '@rocket.chat/federation-room';
+import type { EventID, Pdu, PduForType, PduType, PersistentEventBase, RoomID, State, UserID } from '@rocket.chat/federation-room';
 import { delay, inject, singleton } from 'tsyringe';
 
+import { type DeliveryPage, DeliveryStatsRepository } from './repositories/delivery-stats.repository';
 import { UserRepository } from './repositories/user.repository';
 import { AppServiceRoomService } from './services/appservice-room.service';
 import { AppConfig, ConfigService } from './services/config.service';
 import { DirectoryService } from './services/directory.service';
+import { E2EEService } from './services/e2ee.service';
 import { EduService } from './services/edu.service';
 import { EventAuthorizationService } from './services/event-authorization.service';
 import { EventEmitterService } from './services/event-emitter.service';
@@ -21,7 +23,7 @@ import { EventSenderService } from './services/event-sender.service';
 import { EventService } from './services/event.service';
 import { FederationRequestService } from './services/federation-request.service';
 import { FederationValidationService } from './services/federation-validation.service';
-import { FederationService } from './services/federation.service';
+import { type EncryptedAdmission, FederationService } from './services/federation.service';
 import { InviteService } from './services/invite.service';
 import { MediaService } from './services/media.service';
 import { MessageService } from './services/message.service';
@@ -43,6 +45,7 @@ export class FederationSDK {
 		private readonly inviteService: InviteService,
 		private readonly eventService: EventService,
 		private readonly eduService: EduService,
+		public readonly e2ee: E2EEService,
 		private readonly serverService: ServerService,
 		private readonly configService: ConfigService,
 		private readonly eventAuthorizationService: EventAuthorizationService,
@@ -65,7 +68,23 @@ export class FederationSDK {
 		private readonly stickyEventService: StickyEventService,
 		@inject(delay(() => UserRepository))
 		private readonly userRepository: UserRepository,
+		@inject(delay(() => DeliveryStatsRepository))
+		private readonly deliveryStats: DeliveryStatsRepository,
 	) {}
+
+	private requireDeliveryOrigin() {
+		const origin = this.configService.serverName;
+		if (!origin) throw new Error('Matrix delivery origin unavailable');
+		return origin;
+	}
+
+	async getDeliveryStats() {
+		return this.deliveryStats.snapshot(this.requireDeliveryOrigin());
+	}
+
+	async getDeliveryDestinations(page: DeliveryPage) {
+		return this.deliveryStats.destinations(this.requireDeliveryOrigin(), page);
+	}
 
 	/**
 	 * Ensure the bot user (`sender_localpart`) backing an appservice
@@ -84,11 +103,8 @@ export class FederationSDK {
 		return this.roomService.createDirectMessageRoom(...args);
 	}
 
-	async createDirectMessage({ creatorUserId, members }: { creatorUserId: UserID; members: UserID[] }) {
-		return this.roomService.createDirectMessage({
-			creatorUserId,
-			members,
-		});
+	createDirectMessage(...args: Parameters<typeof this.roomService.createDirectMessage>) {
+		return this.roomService.createDirectMessage(...args);
 	}
 
 	createRoom(...args: Parameters<typeof this.roomService.createRoom>) {
@@ -115,6 +131,45 @@ export class FederationSDK {
 		return this.eventSenderService.sendCustomEvent(...args);
 	}
 
+	sendVerificationEvent(
+		roomId: string,
+		sender: string,
+		deviceId: string,
+		peer: string,
+		type: string,
+		content: Record<string, unknown>,
+		revision: string,
+		authorize: (state: State) => Promise<void>,
+	): Promise<string> {
+		return this.e2ee.sendVerificationEvent(this.eventSenderService, roomId, sender, deviceId, peer, type, content, revision, authorize);
+	}
+
+	getLatestEncryptedReplacement(roomId: string, originalEventId: string, sender: string) {
+		return this.stateService.getLatestEncryptedReplacement(roomId, originalEventId, sender);
+	}
+
+	getEncryptedEventReceipt(id: string, digest: string) {
+		return this.stateService.getEncryptedEventReceipt(id, digest);
+	}
+
+	admitEncryptedEvent(
+		roomId: RoomID,
+		content: Record<string, unknown>,
+		sender: UserID,
+		admission: Omit<EncryptedAdmission, 'verificationRecipient'> & { deviceId: string; revision: string },
+	) {
+		const { id, digest, deviceId, peers, revision, authorize } = admission;
+		return this.eventSenderService.admitEncryptedEvent(roomId, content, sender, {
+			id,
+			digest,
+			peers,
+			authorize: async (state, session, db) => {
+				await authorize(state, session, db);
+				await this.e2ee.fenceSend(session, sender, deviceId, peers, revision);
+			},
+		});
+	}
+
 	sendStateEvent(roomId: RoomID, eventType: string, stateKey: string, content: Record<string, unknown>, senderUserId: UserID) {
 		return this.eventSenderService.sendStateEvent(roomId, eventType, stateKey, content, senderUserId);
 	}
@@ -139,6 +194,11 @@ export class FederationSDK {
 		...args: Parameters<typeof this.eventService.getEventById>
 	): Promise<P | null> {
 		return this.eventService.getEventById(...args);
+	}
+
+	/** Only after authenticating the requesting server and approving access with canAccessResource. */
+	getEventForFederation(eventId: EventID, serverName: string): Promise<Pdu | null> {
+		return this.eventService.getEventForFederation(eventId, serverName);
 	}
 
 	getRedactionTarget(...args: Parameters<typeof this.eventService.getRedactionTarget>) {
@@ -269,6 +329,10 @@ export class FederationSDK {
 		return this.roomService.updateUserPowerLevel(...args);
 	}
 
+	getEncryptedHistoryAbsences(roomId: string, userId: string, eventIds: string[]) {
+		return this.stateService.getEncryptedHistoryAbsences(roomId, userId, eventIds);
+	}
+
 	findStateAtEvent(...args: Parameters<typeof this.stateService.findStateAtEvent>) {
 		return this.stateService.findStateAtEvent(...args);
 	}
@@ -326,8 +390,8 @@ export class FederationSDK {
 		return this.stateService.buildEvent<T>(...args);
 	}
 
-	sendEventToAllServersInRoom(...args: Parameters<typeof this.federationService.sendEventToAllServersInRoom>) {
-		return this.federationService.sendEventToAllServersInRoom(...args);
+	sendEventToAllServersInRoom(event: PersistentEventBase, omitDestinations?: string[]) {
+		return this.federationService.sendEventToAllServersInRoom(event, omitDestinations);
 	}
 
 	makeJoin(...args: Parameters<typeof this.profilesService.makeJoin>) {
@@ -356,6 +420,11 @@ export class FederationSDK {
 
 	sendReadReceipt(...args: Parameters<typeof this.eduService.sendReadReceipt>) {
 		return this.eduService.sendReadReceipt(...args);
+	}
+
+	async retryDelivery(...args: Parameters<typeof this.federationService.retryDelivery>) {
+		this.requireDeliveryOrigin();
+		return this.federationService.retryDelivery(...args);
 	}
 
 	notifyRemoteServerUp(...args: Parameters<typeof this.federationService.notifyRemoteServerUp>) {

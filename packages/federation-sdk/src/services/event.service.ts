@@ -15,6 +15,7 @@ import {
 import { delay, inject, singleton } from 'tsyringe';
 
 import { ConfigService } from './config.service';
+import { E2EEService } from './e2ee.service';
 import { EventEmitterService } from './event-emitter.service';
 import { EventNotifierService } from './event-notifier.service';
 import { ServerService } from './server.service';
@@ -22,8 +23,9 @@ import { StateService } from './state.service';
 import { StickyEventService } from './sticky-event.service';
 import { StagingAreaQueue } from '../queues/staging-area.queue';
 import { EventStagingRepository } from '../repositories/event-staging.repository';
-import { EventRepository } from '../repositories/event.repository';
+import { EventRepository, getStoredRoomId } from '../repositories/event.repository';
 import { getEventSchemaForType } from '../utils/event-schemas';
+import { canReadHistoryAtEvent } from '../utils/history-visibility';
 
 // every room version caps both: https://spec.matrix.org/v1.19/rooms/v1/#event-format
 const MAX_PREV_EVENTS = 20;
@@ -67,6 +69,7 @@ export class EventService {
 		private readonly eventStagingRepository: EventStagingRepository,
 		private readonly eventNotifierService: EventNotifierService,
 		private readonly stickyEventService: StickyEventService,
+		private readonly e2ee: E2EEService,
 	) {}
 
 	async getEventById<T extends PduType, P extends EventStore<PduForType<T>>>(eventId: EventID, type?: T): Promise<P | null> {
@@ -74,6 +77,23 @@ export class EventService {
 			return (this.eventRepository.findByIdAndType(eventId, type) ?? null) as Promise<P>;
 		}
 		return (this.eventRepository.findById(eventId) ?? null) as Promise<P>;
+	}
+
+	async getEventForFederation(eventId: EventID, serverName: string): Promise<Pdu | null> {
+		const stored = await this.eventRepository.findById(eventId);
+		if (!stored) return null;
+
+		const { event, stateId } = stored;
+		if ('state_key' in event && typeof event.state_key === 'string') return event;
+
+		const version = await this.stateService.getRoomVersion(getStoredRoomId(stored));
+		if (stateId && !stored.partial && !stored.outlier && !stored.rejectCode) {
+			const state = await this.stateService.getStateAtStateId(stateId, version);
+			if (canReadHistoryAtEvent(state, serverName)) return event;
+		}
+
+		// Keep the signed content hash even when the stored PDU was already redacted.
+		return PersistentEventFactory.createFromRawEvent(event, version).redactedRawEvent as Pdu;
 	}
 
 	// which event a redaction targets. consumers must not read the field themselves: it is a top
@@ -147,7 +167,7 @@ export class EventService {
 			this.currentTransactions.add(origin);
 
 			// process both PDU and EDU in "parallel" to no block EDUs due to heavy PDU operations
-			await Promise.all([this.processIncomingPDUs(origin, pdus), edus && this.processIncomingEDUs(edus)]);
+			await Promise.all([this.processIncomingPDUs(origin, pdus), edus && this.processIncomingEDUs(origin, edus)]);
 		} finally {
 			this.currentTransactions.delete(origin);
 		}
@@ -196,8 +216,11 @@ export class EventService {
 							err instanceof Error &&
 							err.name === 'UnknownRoomError' &&
 							event.type === 'm.room.member' &&
+							typeof event.state_key === 'string' &&
+							Number.isSafeInteger(event.depth) &&
 							['ban', 'leave'].includes(event.content.membership)
 						) {
+							await this.eventRepository.withdrawPendingInvites(roomId, event.state_key, origin, event.depth);
 							await this.eventEmitterService.emit('homeserver.matrix.membership.rejected', {
 								event,
 								reason: err.message,
@@ -298,10 +321,16 @@ export class EventService {
 		);
 	}
 
-	private async processIncomingEDUs(edus: BaseEDU[]): Promise<void> {
+	private async processIncomingEDUs(origin: string, edus: BaseEDU[]): Promise<void> {
 		this.logger.debug(`Processing ${edus.length} incoming EDUs`);
 
 		for await (const edu of edus) {
+			// A failed durable write must fail the transaction so the sending server retries.
+			if (edu?.edu_type === 'm.direct_to_device' || edu?.edu_type === 'm.device_list_update' || edu?.edu_type === 'm.signing_key_update') {
+				await this.e2ee.receive(origin, edu);
+				continue;
+			}
+
 			try {
 				await this.processEDU(edu);
 			} catch (error) {
@@ -810,10 +839,10 @@ export class EventService {
 	// event through the state graph, then notify listeners. Without `receivedAt`
 	// the event is never sticky
 	async authorizeAndPersist(event: PersistentEventBase, receivedAt?: number): Promise<void> {
-		await this.stateService.handlePdu(event);
-		const stickyExpiresAt = receivedAt === undefined ? undefined : await this.stickyEventService.markSticky(event, receivedAt);
+		const state = await this.stateService.persistPdu(event);
+		const expiresAt = receivedAt === undefined ? undefined : await this.stickyEventService.markSticky(event, receivedAt);
 		await this.stickyEventService.endStickinessOfRedacted(event);
-		await this.eventNotifierService.notify(event, stickyExpiresAt === undefined ? {} : { sticky: { expiresAt: stickyExpiresAt } });
+		await this.eventNotifierService.notify(event, { state, sticky: expiresAt === undefined ? undefined : { expiresAt } });
 		void this.stickyEventService.catchUpIfNewServer(event);
 	}
 }

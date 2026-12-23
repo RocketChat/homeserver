@@ -413,8 +413,9 @@ const EncryptedContentSchema = BaseTimelineContentSchema.extend({
 });
 
 export const PduEncryptionEventContentSchema = z.object({
-	algorithm: z.enum(['m.megolm.v1.aes-sha2']).describe('The algorithm used to encrypt the content.'),
-	ciphertext: z.string().describe('The encrypted content.'),
+	algorithm: z.string().min(1),
+	rotation_period_ms: z.number().int().nonnegative().optional(),
+	rotation_period_msgs: z.number().int().nonnegative().optional(),
 });
 
 export type PduMessageEventContent = z.infer<typeof PduMessageEventContentSchema>;

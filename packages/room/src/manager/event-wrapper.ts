@@ -162,13 +162,14 @@ export abstract class PersistentEventBase<Version extends RoomVersion = RoomVers
 		return this.rawEvent.origin_server_ts;
 	}
 
-	// if we are accessing the inner event, the event itself should be frozen immediately to not change the reference hash any longer, affecting the id
-	// if anywhere the code still tries to, we will throw an error, which is why "lock" isn't just a flag in the class.
 	get event(): Readonly<PduForType<Type>> {
+		// A stripped timeline predecessor still references the hash of its original content.
+		const originalHash = this.rawEvent.hashes?.sha256;
+		const stripped = originalHash && this.isTimelineEvent() && Object.keys(this.rawEvent.content).length === 0;
 		return {
 			...this.getEventWithoutHashes(),
 			hashes: {
-				sha256: toUnpaddedBase64(this.getContentHash()),
+				sha256: stripped ? originalHash : this.getContentHashString(),
 			},
 			signatures: this.signatures,
 			unsigned: this.rawEvent.unsigned ?? {},

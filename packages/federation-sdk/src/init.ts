@@ -4,13 +4,19 @@ import type { Collection } from 'mongodb';
 import { container } from 'tsyringe';
 
 import { StagingAreaListener } from './listeners/staging-area.listener';
+import { assertDeliveryStartup } from './repositories/delivery-startup.repository';
+import { DeliveryStatsRepository } from './repositories/delivery-stats.repository';
+import { E2EERepository } from './repositories/e2ee.repository';
 import type { Key } from './repositories/key.repository';
 import type { Lock } from './repositories/lock.repository';
 import type { Room } from './repositories/room.repository';
 import type { Server } from './repositories/server.repository';
 import type { StateGraphStore } from './repositories/state-graph.repository';
+import { TransactionRepository } from './repositories/transaction.repository';
 import type { Upload } from './repositories/upload.repository';
 import { DatabaseConnectionService } from './services/database-connection.service';
+import { E2EEService } from './services/e2ee.service';
+import { FederationSenderService } from './services/federation-sender.service';
 // import { EventService } from './services/event.service';
 
 export async function init({
@@ -23,6 +29,17 @@ export async function init({
 }) {
 	const dbConnection = new DatabaseConnectionService(dbConfig);
 	const db = await dbConnection.getDb();
+	try {
+		await assertDeliveryStartup(db);
+	} catch (error) {
+		await dbConnection.disconnect();
+		throw error;
+	}
+
+	container.registerInstance(DeliveryStatsRepository, new DeliveryStatsRepository(db));
+
+	container.registerInstance(E2EERepository, new E2EERepository(db));
+	container.registerInstance(TransactionRepository, new TransactionRepository(db));
 
 	container.register<Collection<EventStore>>('EventCollection', {
 		useValue: db.collection<EventStore>('rocketchat_federation_events'),
@@ -57,6 +74,8 @@ export async function init({
 	});
 	// this is required to initialize the listener and register the queue handler
 	container.resolve(StagingAreaListener);
+	void container.resolve(E2EEService).start();
+	void container.resolve(FederationSenderService).start();
 
 	// once the db is initialized we look for old staged events and try to process them
 	// setTimeout(async () => {

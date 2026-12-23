@@ -21,11 +21,46 @@ import type { StickyEventService } from './sticky-event.service';
 const ROOM_ID = '!room:example.com' as RoomID;
 const SENDER = '@bridge:example.com' as UserID;
 
+test('overlapping admissions wait for the local writer, release on failure and leave independent recipients unblocked', async () => {
+	const started: string[] = [];
+	const lock = Promise.withResolvers<void>();
+	const state = {
+		async getEncryptedEventReceipt(id: string) {
+			started.push(id);
+			if (id === 'first') {
+				await lock.promise;
+				throw new Error('device retired');
+			}
+			return { eventId: id, originServerTs: 1 };
+		},
+	} as unknown as StateService;
+	const sender = new EventSenderService(state, {} as FederationService, {} as EventRouterService, {} as StickyEventService);
+	const admit = (id: string, peers: string[]) =>
+		sender.admitEncryptedEvent(ROOM_ID, {}, SENDER, {
+			id,
+			peers,
+			digest: id,
+			authorize: async () => {
+				throw new Error('unexpected write');
+			},
+		});
+	const first = admit('first', ['a', 'b']);
+	const second = admit('second', ['b', 'c']);
+	const third = admit('third', ['c']);
+	await admit('unrelated', ['d']);
+	const beforeRelease = [...started];
+	lock.resolve();
+	await expect(first).rejects.toThrow('device retired');
+	expect((await second).eventId).toBe('second');
+	expect((await third).eventId).toBe('third');
+	expect(beforeRelease).toEqual(['first', 'unrelated']);
+	expect(started).toEqual(['first', 'unrelated', 'second', 'third']);
+});
+
 describe('EventSenderService.sendCustomEvent', () => {
 	let service: EventSenderService;
 	let buildEvent: ReturnType<typeof mock>;
 	let getRoomVersion: ReturnType<typeof mock>;
-	let handlePdu: ReturnType<typeof mock>;
 	let sendEventToAllServersInRoom: ReturnType<typeof mock>;
 	let routePersistent: ReturnType<typeof mock>;
 
@@ -40,11 +75,10 @@ describe('EventSenderService.sendCustomEvent', () => {
 			builtEvent = { ...(raw as object), eventId: '$evt:example.com', rejected: false } as unknown as PersistentEventBase;
 			return builtEvent;
 		});
-		handlePdu = mock(async () => undefined);
 		sendEventToAllServersInRoom = mock(async () => undefined);
 		routePersistent = mock(async () => undefined);
 
-		const stateService = { getRoomVersion, buildEvent, handlePdu } as unknown as StateService;
+		const stateService = { getRoomVersion, buildEvent } as unknown as StateService;
 		const federationService = { sendEventToAllServersInRoom } as unknown as FederationService;
 		const eventRouterService = { routePersistent } as unknown as EventRouterService;
 
@@ -63,7 +97,6 @@ describe('EventSenderService.sendCustomEvent', () => {
 		expect(rawPassedToBuild.sender).toBe(SENDER);
 		expect(rawPassedToBuild.room_id).toBe(ROOM_ID);
 
-		expect(handlePdu).toHaveBeenCalledTimes(1);
 		expect(sendEventToAllServersInRoom).toHaveBeenCalledWith(builtEvent);
 		expect(routePersistent).toHaveBeenCalledWith(builtEvent);
 		expect(result).toBe(builtEvent);
@@ -83,7 +116,6 @@ describe('EventSenderService.sendCustomEvent', () => {
 		await expect(service.sendCustomEvent(ROOM_ID, 'm.room.message', { foo: 'bar' }, SENDER)).rejects.toThrow(/failed schema validation/);
 
 		expect(buildEvent).not.toHaveBeenCalled();
-		expect(handlePdu).not.toHaveBeenCalled();
 		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
 		expect(routePersistent).not.toHaveBeenCalled();
 	});
@@ -95,7 +127,6 @@ describe('EventSenderService.sendCustomEvent', () => {
 		await expect(service.sendCustomEvent(ROOM_ID, 'org.matrix.bridge.ping', {}, SENDER)).rejects.toThrow(UnknownRoomError);
 
 		expect(buildEvent).not.toHaveBeenCalled();
-		expect(handlePdu).not.toHaveBeenCalled();
 	});
 
 	test('throws and does not federate when the built event is rejected', async () => {
@@ -106,7 +137,6 @@ describe('EventSenderService.sendCustomEvent', () => {
 
 		await expect(service.sendCustomEvent(ROOM_ID, 'org.matrix.bridge.ping', {}, SENDER)).rejects.toThrow('nope');
 
-		expect(handlePdu).toHaveBeenCalledTimes(1);
 		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
 		expect(routePersistent).not.toHaveBeenCalled();
 	});
@@ -118,7 +148,6 @@ describe('EventSenderService.sendStateEvent', () => {
 
 	let service: EventSenderService;
 	let buildEvent: ReturnType<typeof mock>;
-	let handlePdu: ReturnType<typeof mock>;
 	let sendEventToAllServersInRoom: ReturnType<typeof mock>;
 	let routePersistent: ReturnType<typeof mock>;
 	let builtEvent: PersistentEventBase;
@@ -128,11 +157,10 @@ describe('EventSenderService.sendStateEvent', () => {
 			builtEvent = PersistentEventFactory.createFromRawEvent(raw as Pdu, '10');
 			return builtEvent;
 		});
-		handlePdu = mock(async () => undefined);
 		sendEventToAllServersInRoom = mock(async () => undefined);
 		routePersistent = mock(async () => undefined);
 
-		const stateService = { getRoomVersion: mock(async () => '10'), buildEvent, handlePdu } as unknown as StateService;
+		const stateService = { getRoomVersion: mock(async () => '10'), buildEvent } as unknown as StateService;
 		const federationService = { sendEventToAllServersInRoom } as unknown as FederationService;
 		const eventRouterService = { routePersistent } as unknown as EventRouterService;
 
@@ -153,7 +181,6 @@ describe('EventSenderService.sendStateEvent', () => {
 			room_id: ROOM_ID,
 		});
 		expect(builtEvent.isState()).toBe(true);
-		expect(handlePdu).toHaveBeenCalledWith(builtEvent);
 		expect(sendEventToAllServersInRoom).toHaveBeenCalledWith(builtEvent);
 		expect(routePersistent).toHaveBeenCalledWith(builtEvent);
 		expect(result).toEqual({ eventId: builtEvent.eventId });
@@ -172,7 +199,6 @@ describe('EventSenderService.sendStateEvent', () => {
 		);
 
 		expect(buildEvent).not.toHaveBeenCalled();
-		expect(handlePdu).not.toHaveBeenCalled();
 	});
 
 	test('refuses m.room.create before building or sending', async () => {
@@ -181,12 +207,11 @@ describe('EventSenderService.sendStateEvent', () => {
 		);
 
 		expect(buildEvent).not.toHaveBeenCalled();
-		expect(handlePdu).not.toHaveBeenCalled();
 		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
 	});
 
 	test('throws EventRejectedError and does not relay when authorization rejects the event', async () => {
-		handlePdu.mockImplementationOnce(async (event: PersistentEventBase) => {
+		sendEventToAllServersInRoom.mockImplementationOnce(async (event: PersistentEventBase) => {
 			event.reject(RejectCodes.AuthError, 'user power level 0 is less than event required power level 50');
 			throw new StateResolverAuthorizationError(RejectCodes.AuthError, {
 				rejectedEvent: event,
@@ -203,18 +228,16 @@ describe('EventSenderService.sendStateEvent', () => {
 			reason: 'user power level 0 is less than event required power level 50',
 		});
 		expect((error as Error).cause).toBeInstanceOf(StateResolverAuthorizationError);
-		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
 		expect(routePersistent).not.toHaveBeenCalled();
 	});
 
 	test('passes through a failure that is not a rejection', async () => {
-		handlePdu.mockImplementationOnce(async (event: PersistentEventBase) => {
+		sendEventToAllServersInRoom.mockImplementationOnce(async (event: PersistentEventBase) => {
 			throw new PartialStateResolutionError(event);
 		});
 
 		await expect(service.sendStateEvent(ROOM_ID, CALL_MEMBER, STATE_KEY, {}, SENDER)).rejects.toBeInstanceOf(PartialStateResolutionError);
-
-		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
+		expect(routePersistent).not.toHaveBeenCalled();
 	});
 });
 
@@ -224,7 +247,6 @@ describe('EventSenderService.sendStickyEvent', () => {
 
 	let service: EventSenderService;
 	let buildEvent: ReturnType<typeof mock>;
-	let handlePdu: ReturnType<typeof mock>;
 	let markSticky: ReturnType<typeof mock>;
 	let sendEventToAllServersInRoom: ReturnType<typeof mock>;
 	let routePersistent: ReturnType<typeof mock>;
@@ -235,12 +257,11 @@ describe('EventSenderService.sendStickyEvent', () => {
 			builtEvent = PersistentEventFactory.createFromRawEvent(raw as Pdu, '10');
 			return builtEvent;
 		});
-		handlePdu = mock(async () => undefined);
 		markSticky = mock(async () => undefined);
 		sendEventToAllServersInRoom = mock(async () => undefined);
 		routePersistent = mock(async () => undefined);
 
-		const stateService = { getRoomVersion: mock(async () => '10'), buildEvent, handlePdu } as unknown as StateService;
+		const stateService = { getRoomVersion: mock(async () => '10'), buildEvent } as unknown as StateService;
 		const federationService = { sendEventToAllServersInRoom } as unknown as FederationService;
 		const eventRouterService = { routePersistent } as unknown as EventRouterService;
 		const stickyEventService = { enabled: true, markSticky } as unknown as StickyEventService;
@@ -261,7 +282,6 @@ describe('EventSenderService.sendStickyEvent', () => {
 		});
 		expect(raw).not.toHaveProperty('state_key');
 		expect(builtEvent.event).toHaveProperty('msc4354_sticky', { duration_ms: 3_600_000 });
-		expect(handlePdu).toHaveBeenCalledWith(builtEvent);
 		expect(markSticky).toHaveBeenCalledWith(builtEvent, raw.origin_server_ts);
 		expect(sendEventToAllServersInRoom).toHaveBeenCalledWith(builtEvent);
 		expect(routePersistent).toHaveBeenCalledWith(builtEvent);
@@ -299,7 +319,7 @@ describe('EventSenderService.sendStickyEvent', () => {
 	});
 
 	test('throws EventRejectedError and neither records nor relays the event when authorization rejects it', async () => {
-		handlePdu.mockImplementationOnce(async (event: PersistentEventBase) => {
+		sendEventToAllServersInRoom.mockImplementationOnce(async (event: PersistentEventBase) => {
 			event.reject(RejectCodes.AuthError, "sender's membership is not join");
 			throw new StateResolverAuthorizationError(RejectCodes.AuthError, { rejectedEvent: event, reason: "sender's membership is not join" });
 		});
@@ -307,7 +327,6 @@ describe('EventSenderService.sendStickyEvent', () => {
 		await expect(service.sendStickyEvent(ROOM_ID, RTC_MEMBER, CONTENT, SENDER, 110_000)).rejects.toBeInstanceOf(EventRejectedError);
 
 		expect(markSticky).not.toHaveBeenCalled();
-		expect(sendEventToAllServersInRoom).not.toHaveBeenCalled();
 		expect(routePersistent).not.toHaveBeenCalled();
 	});
 });

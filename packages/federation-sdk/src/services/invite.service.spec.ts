@@ -80,7 +80,7 @@ describe('InviteService', async () => {
 
 	const federationService = {
 		inviteUser: () => Promise.resolve(),
-		sendEventToAllServersInRoom: () => Promise.resolve(),
+		sendEventToAllServersInRoom: stateService.handlePdu.bind(stateService),
 	} as unknown as FederationService;
 
 	const federationValidationService = {

@@ -9,7 +9,7 @@ import type { StateService } from './state.service';
 const roomId = '!room:hs1' as RoomID;
 const userId = '@alice:hs2' as UserID;
 
-function buildService(roomVersion: RoomVersion) {
+function buildService(roomVersion: RoomVersion, membership = 'invite') {
 	const membershipEvent = {
 		type: 'm.room.member',
 		room_id: roomId,
@@ -26,7 +26,10 @@ function buildService(roomVersion: RoomVersion) {
 			return roomVersion;
 		},
 		async getLatestRoomState2() {
-			return { isUserInvited: () => true };
+			return {
+				isUserInvited: (id: UserID) => id === userId && membership === 'invite',
+				isUserInRoom: (id: UserID) => id === userId && membership === 'join',
+			};
 		},
 		async buildEvent(_event: unknown, version: RoomVersion) {
 			built.roomVersion = version;
@@ -38,6 +41,17 @@ function buildService(roomVersion: RoomVersion) {
 }
 
 describe('makeJoin', () => {
+	it('lets the same member resume when the resident committed the join before the requester finished', async () => {
+		const { service, membershipEvent } = buildService('10', 'join');
+		expect((await service.makeJoin(roomId, userId, ['10'])).event).toEqual(membershipEvent);
+		await expect(service.makeJoin(roomId, '@other:hs2' as UserID, ['10'])).rejects.toThrow('not invited');
+	});
+
+	it.each(['leave', 'ban', 'knock'])('does not resume a join after %s', async (membership) => {
+		const { service } = buildService('10', membership);
+		await expect(service.makeJoin(roomId, userId, ['10'])).rejects.toThrow('not invited');
+	});
+
 	it('reports the room version the asking server is missing support for', async () => {
 		const { service } = buildService('11');
 

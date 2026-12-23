@@ -55,7 +55,7 @@ describe('SendJoinService', async () => {
 		{ emit: () => Promise.resolve() } as unknown as EventEmitterService,
 		stateService,
 		configService,
-		{ sendEventToAllServersInRoom: () => Promise.resolve() } as unknown as FederationService,
+		{ sendEventToAllServersInRoom: stateService.handlePdu.bind(stateService) } as unknown as FederationService,
 		{ catchUpIfNewServer: () => Promise.resolve() } as unknown as StickyEventService,
 	);
 
@@ -144,11 +144,10 @@ describe('SendJoinService.sendJoin', () => {
 				getRoomVersion: async () => '10',
 				buildEvent: async () => join,
 				getLatestRoomState: async () => stateBefore,
-				handlePdu,
 				signEvent: async (event: unknown) => event,
 			} as unknown as StateService,
 			{ serverName: 'hs1' } as ConfigService,
-			{ sendEventToAllServersInRoom: async () => undefined } as unknown as FederationService,
+			{ sendEventToAllServersInRoom: handlePdu } as unknown as FederationService,
 			{ catchUpIfNewServer } as unknown as StickyEventService,
 		);
 

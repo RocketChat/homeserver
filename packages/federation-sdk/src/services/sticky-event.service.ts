@@ -160,7 +160,8 @@ export class StickyEventService {
 				.toArray();
 
 			for (const { event } of own) {
-				this.federationSenderService.sendPDU(destination, event);
+				// eslint-disable-next-line no-await-in-loop -- Preserve sticky event order for the new server.
+				await this.federationSenderService.sendPDU(destination, event);
 			}
 
 			this.logger.info({ msg: 'Caught up a newly joined server on sticky events', roomId, destination, count: own.length });
@@ -208,7 +209,8 @@ export class StickyEventService {
 					if (server === serverName || (destination && server !== destination)) {
 						continue;
 					}
-					this.federationSenderService.sendPDU(server, event);
+					// eslint-disable-next-line no-await-in-loop -- Enqueue older events before their replacements.
+					await this.federationSenderService.sendPDU(server, event);
 					count++;
 				}
 			}

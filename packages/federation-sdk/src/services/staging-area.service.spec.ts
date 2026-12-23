@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from 'bun:test';
+import { describe, expect, it, mock, spyOn } from 'bun:test';
 
 import type { EventStagingStore } from '@rocket.chat/federation-core';
 import type { EventID, Pdu, RoomID } from '@rocket.chat/federation-room';
@@ -73,9 +73,11 @@ function setup({ fetchById }: { fetchById: boolean }) {
 }
 
 async function drain(service: StagingAreaService) {
-	for await (const _ of service.processEventForRoom(roomId)) {
-		// one pass over the staged events
+	let lastEventId: EventID | undefined;
+	for await (const event of service.processEventForRoom(roomId)) {
+		lastEventId = event._id;
 	}
+	return lastEventId;
 }
 
 describe('StagingAreaService dependency stage', () => {
@@ -122,12 +124,18 @@ describe('StagingAreaService authorization stage', () => {
 		expect(eventService.markEventAsUnstaged).toHaveBeenCalledWith(stagedJoin);
 	});
 
-	it('keeps staged an event that failed for any other reason', async () => {
+	it('retains failed events for retry without logging their payload or raw error', async () => {
 		const { service, eventService } = setupWithDependencies();
-		eventService.authorizeAndPersist.mockRejectedValue(new Error('mongo is down'));
-
-		await drain(service);
-
-		expect(eventService.markEventAsUnstaged).not.toHaveBeenCalled();
+		const { logger } = service as unknown as { logger: { error: (entry: Record<string, unknown>) => void } };
+		const log = spyOn(logger, 'error').mockImplementation(() => undefined);
+		eventService.authorizeAndPersist.mockRejectedValue(Object.assign(new Error('mongo is down'), { event: stagedJoin.event }));
+		try {
+			const failedId = await drain(service);
+			expect(eventService.markEventAsUnstaged).not.toHaveBeenCalled();
+			expect(log.mock.calls.map(([entry]) => entry.eventId)).toEqual([failedId]);
+			expect(JSON.stringify(log.mock.calls).includes('content')).toBe(false);
+		} finally {
+			log.mockRestore();
+		}
 	});
 });

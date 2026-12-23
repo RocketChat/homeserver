@@ -122,12 +122,8 @@ export class MessageService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(event);
-		if (event.rejected) {
-			throw new Error(event.rejectReason);
-		}
-
-		this.eventSenderService.dispatch(event);
+		await this.eventSenderService.admit(event);
+		this.eventSenderService.routeToAppservices(event);
 
 		return event;
 	}
@@ -176,12 +172,8 @@ export class MessageService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(event);
-		if (event.rejected) {
-			throw new Error(event.rejectReason);
-		}
-
-		this.eventSenderService.dispatch(event);
+		await this.eventSenderService.admit(event);
+		this.eventSenderService.routeToAppservices(event);
 
 		return event;
 	}
@@ -254,9 +246,8 @@ export class MessageService {
 			sender: senderUserId,
 		});
 
-		await this.stateService.handlePdu(reactionEvent);
-
-		this.eventSenderService.dispatch(reactionEvent);
+		await this.eventSenderService.admit(reactionEvent);
+		this.eventSenderService.routeToAppservices(reactionEvent);
 
 		return reactionEvent.eventId;
 	}
@@ -278,9 +269,9 @@ export class MessageService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(redactionEvent);
+		await this.eventSenderService.admit(redactionEvent);
 
-		this.eventSenderService.dispatch(redactionEvent);
+		this.eventSenderService.routeToAppservices(redactionEvent);
 
 		return redactionEvent.eventId;
 	}
@@ -318,9 +309,9 @@ export class MessageService {
 			sender: senderUserId,
 		});
 
-		await this.stateService.handlePdu(redactionEvent);
+		await this.eventSenderService.admit(redactionEvent);
 
-		this.eventSenderService.dispatch(redactionEvent);
+		this.eventSenderService.routeToAppservices(redactionEvent);
 
 		return redactionEvent.eventId;
 	}
@@ -353,10 +344,10 @@ export class MessageService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(redactionEvent);
+		await this.eventSenderService.admit(redactionEvent);
 		await this.stickyEventService.endStickinessOfRedacted(redactionEvent);
 
-		this.eventSenderService.dispatch(redactionEvent);
+		this.eventSenderService.routeToAppservices(redactionEvent);
 
 		return redactionEvent.eventId;
 	}

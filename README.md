@@ -33,6 +33,26 @@ bun run index.ts
 This project was created using `bun init` in bun v1.0.30. [Bun](https://bun.sh) is a fast all-in-one JavaScript runtime.
 
 
+## Test encrypted federation
+
+Use a fresh, disposable MongoDB replica set. Encrypted event delivery requires
+transactions, and the integration tests create and drop test databases. Do not
+connect the test runner to an existing workspace. The SDK rejects unmarked
+Matrix delivery data and unapproved restores at startup.
+
+```shell
+bun run build
+bun lint
+bun tsc --noEmit
+export MONGO_URL='mongodb://127.0.0.1:27017/?directConnection=true'
+MONGO_URI="$MONGO_URL" RUN_MONGO_TESTS=1 bun test:coverage
+```
+
+The SDK stores public device keys, delivers encrypted events and maintains
+encrypted backups. Clients encrypt and decrypt message bodies. To test that
+boundary, use two federated clients and confirm that each can read the other's
+messages in an encrypted private room.
+
 ## Run locally with Rocket.Chat
 
 ### Run at homeserver side

@@ -41,6 +41,7 @@ import { EventStagingRepository } from '../repositories/event-staging.repository
 import { EventRepository } from '../repositories/event.repository';
 import { LOCK_TIMEOUT_MS, LockRepository } from '../repositories/lock.repository';
 import { RoomRepository } from '../repositories/room.repository';
+import { canReadHistoryAtEvent } from '../utils/history-visibility';
 
 const ROOM_LOCK_RETRY_MS = 200;
 
@@ -337,6 +338,11 @@ export class RoomService {
 
 			await stateService.handlePdu(joinRuleEvent);
 
+			// A private display name is not a directory entry. Clients reopen the room by its canonical alias if present.
+			if (!alias && joinRule === 'invite') {
+				return { room_id: roomCreateEvent.roomId, event_id: roomCreateEvent.eventId };
+			}
+
 			const canonicalAliasEvent = await stateService.buildEvent<'m.room.canonical_alias'>(
 				{
 					type: 'm.room.canonical_alias',
@@ -429,9 +435,7 @@ export class RoomService {
 			roomversion,
 		);
 
-		await stateService.handlePdu(roomNameEvent);
-
-		void this.federationService.sendEventToAllServersInRoom(roomNameEvent);
+		await this.federationService.sendEventToAllServersInRoom(roomNameEvent);
 
 		return roomNameEvent;
 	}
@@ -457,13 +461,11 @@ export class RoomService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(topicEvent);
+		await this.federationService.sendEventToAllServersInRoom(topicEvent);
 
 		if (topicEvent.rejected) {
 			throw new Error(topicEvent.rejectReason);
 		}
-
-		void this.federationService.sendEventToAllServersInRoom(topicEvent);
 
 		return topicEvent;
 	}
@@ -512,11 +514,9 @@ export class RoomService {
 			roomState.version,
 		);
 
-		await this.stateService.handlePdu(event);
+		await this.federationService.sendEventToAllServersInRoom(event);
 
 		logger.info(`Successfully created and stored m.room.power_levels event ${event.eventId} for room ${roomId}`);
-
-		void this.federationService.sendEventToAllServersInRoom(event);
 
 		return event.eventId;
 	}
@@ -578,12 +578,10 @@ export class RoomService {
 			throw new Error(`Server ${this.configService.serverName} is not resident in room ${roomId}`);
 		}
 
-		await this.stateService.handlePdu(leaveEvent);
+		await this.federationService.sendEventToAllServersInRoom(leaveEvent);
 		if (leaveEvent.rejected) {
 			throw new Error(leaveEvent.rejectReason);
 		}
-
-		void this.federationService.sendEventToAllServersInRoom(leaveEvent);
 
 		await this.eventEmitterService.emit('homeserver.matrix.membership', {
 			event_id: leaveEvent.eventId,
@@ -615,11 +613,9 @@ export class RoomService {
 		const makeLeaveResponse = await this.makeLeave(roomId, senderId, this.configService.serverName);
 		const leaveEvent = PersistentEventFactory.createFromRawEvent(makeLeaveResponse.event, makeLeaveResponse.room_version);
 
-		await this.stateService.handlePdu(leaveEvent);
+		await this.federationService.sendEventToAllServersInRoom(leaveEvent);
 
 		logger.info(`Successfully created and stored m.room.member (leave) event ${leaveEvent.eventId} for user ${senderId} in room ${roomId}`);
-
-		void this.federationService.sendEventToAllServersInRoom(leaveEvent);
 
 		return leaveEvent.eventId;
 	}
@@ -652,13 +648,11 @@ export class RoomService {
 			sender: senderId,
 		});
 
-		await this.stateService.handlePdu(kickEvent);
+		await this.federationService.sendEventToAllServersInRoom(kickEvent);
 
 		logger.info(
 			`Successfully created and stored m.room.member (kick) event ${kickEvent.eventId} for user ${kickedUserId} in room ${roomId}`,
 		);
-
-		void this.federationService.sendEventToAllServersInRoom(kickEvent);
 
 		return kickEvent.eventId;
 	}
@@ -692,11 +686,9 @@ export class RoomService {
 			sender: senderId,
 		});
 
-		await this.stateService.handlePdu(banEvent);
+		await this.federationService.sendEventToAllServersInRoom(banEvent);
 
 		logger.info(`Successfully created and stored m.room.member (ban) event ${banEvent.eventId} for user ${bannedUserId} in room ${roomId}`);
-
-		void this.federationService.sendEventToAllServersInRoom(banEvent);
 
 		return banEvent.eventId;
 	}
@@ -764,13 +756,11 @@ export class RoomService {
 				createEvent.version,
 			);
 
-			await stateService.handlePdu(membershipEvent);
+			await federationService.sendEventToAllServersInRoom(membershipEvent);
 
 			if (membershipEvent.rejected) {
 				throw new Error(membershipEvent.rejectReason);
 			}
-
-			void federationService.sendEventToAllServersInRoom(membershipEvent);
 
 			await this.eventEmitterService.emit('homeserver.matrix.membership', {
 				event_id: membershipEvent.eventId,
@@ -938,7 +928,14 @@ export class RoomService {
 						'processing state at event',
 					);
 					await stateService._resolveStateAtEvent(missingEvent);
-					void this.eventStagingRepository.create(missingEvent.eventId, residentServer, missingEvent.event, 'join');
+					// A predecessor can complete the graph without being part of our chat history.
+					if (missingEvent.isTimelineEvent()) {
+						const atEvent = await stateService.getStateAtEvent(missingEvent);
+						if (!canReadHistoryAtEvent(atEvent, this.configService.serverName)) {
+							continue;
+						}
+					}
+					await this.eventStagingRepository.create(missingEvent.eventId, residentServer, missingEvent.event, 'join');
 				}
 
 				// if partial, join event will also be partial
@@ -999,6 +996,7 @@ export class RoomService {
 		await this.stateService.signEvent(leaveEvent);
 
 		await this.federationService.sendLeave(leaveEvent, invitingServer);
+		await this.eventRepository.declineInvite(inviteEventStore._id);
 
 		await this.eventEmitterService.emit('homeserver.matrix.membership', {
 			event_id: leaveEvent.eventId,
@@ -1033,7 +1031,7 @@ export class RoomService {
 			sender: userId,
 		});
 
-		await this.stateService.handlePdu(newMembershipEvent);
+		await this.federationService.sendEventToAllServersInRoom(newMembershipEvent);
 
 		if (newMembershipEvent.rejected) {
 			throw new Error(newMembershipEvent.rejectReason);
@@ -1043,8 +1041,6 @@ export class RoomService {
 			event_id: newMembershipEvent.eventId,
 			event: newMembershipEvent.event,
 		});
-
-		void this.federationService.sendEventToAllServersInRoom(newMembershipEvent);
 
 		return newMembershipEvent;
 	}
@@ -1099,7 +1095,7 @@ export class RoomService {
 				missing,
 			});
 
-			throw new Error();
+			throw new Error('Unable to complete room history for the join');
 		}
 
 		for await (const askingServer of serverList) {
@@ -1129,7 +1125,7 @@ export class RoomService {
 				missing,
 			});
 
-			throw new Error();
+			throw new Error('Unable to complete room history for the join');
 		}
 
 		// all found
@@ -1230,12 +1226,9 @@ export class RoomService {
 			roomVersion,
 		);
 
-		const _stateId = await this.stateService.handlePdu(event);
+		await this.federationService.sendEventToAllServersInRoom(event);
 
 		await this.roomRepository.markRoomAsDeleted(roomId, event.eventId);
-
-		// TODO: check if all sendEventToAllServersInRoom should be followed by an emitter
-		void this.federationService.sendEventToAllServersInRoom(event);
 
 		logger.info(`Successfully marked room ${roomId} as tombstone`);
 
@@ -1313,18 +1306,16 @@ export class RoomService {
 			state.version,
 		);
 
-		await this.stateService.handlePdu(event);
+		await this.federationService.sendEventToAllServersInRoom(event);
 
 		if (event.rejected) {
 			throw new Error(event.rejectReason);
 		}
 
-		void this.federationService.sendEventToAllServersInRoom(event);
-
 		return event;
 	}
 
-	async createDirectMessage({ creatorUserId, members }: { creatorUserId: UserID; members: UserID[] }) {
+	async createDirectMessage({ creatorUserId, members, encrypted }: { creatorUserId: UserID; members: UserID[]; encrypted?: boolean }) {
 		const roomCreateEvent = PersistentEventFactory.newCreateEvent(creatorUserId, this.configService.defaultRoomVersion);
 
 		await this.stateService.signEvent(roomCreateEvent);
@@ -1416,7 +1407,7 @@ export class RoomService {
 		const historyVisibilityEvent = await this.stateService.buildEvent<'m.room.history_visibility'>(
 			{
 				type: 'm.room.history_visibility',
-				content: { history_visibility: 'shared' },
+				content: { history_visibility: encrypted ? 'joined' : 'shared' },
 				room_id: roomCreateEvent.roomId,
 				state_key: '',
 				auth_events: [],
@@ -1447,7 +1438,24 @@ export class RoomService {
 
 		await this.stateService.handlePdu(guestAccessEvent);
 
-		let memberDepthCounter = 7;
+		let nextDepth = 7;
+		if (encrypted) {
+			const encryptionEvent = await this.stateService.buildEvent<'m.room.encryption'>(
+				{
+					type: 'm.room.encryption',
+					content: { algorithm: 'm.megolm.v1.aes-sha2' },
+					room_id: roomCreateEvent.roomId,
+					state_key: '',
+					auth_events: [],
+					depth: nextDepth++,
+					prev_events: [],
+					origin_server_ts: Date.now(),
+					sender: creatorUserId,
+				},
+				roomCreateEvent.version,
+			);
+			await this.stateService.handlePdu(encryptionEvent);
+		}
 
 		for await (const member of members) {
 			// TODO we need to query profile for each member to get displayname and avatar
@@ -1463,7 +1471,7 @@ export class RoomService {
 					},
 					room_id: roomCreateEvent.roomId,
 					state_key: member,
-					depth: memberDepthCounter++,
+					depth: nextDepth++,
 					origin_server_ts: Date.now(),
 					sender: creatorUserId,
 				},
@@ -1741,13 +1749,11 @@ export class RoomService {
 			roomVersion,
 		);
 
-		await this.stateService.handlePdu(membershipEvent);
+		await this.federationService.sendEventToAllServersInRoom(membershipEvent);
 
 		if (membershipEvent.rejected) {
 			throw new Error(`Failed to update room membership: ${membershipEvent.rejectReason}`);
 		}
-
-		void this.federationService.sendEventToAllServersInRoom(membershipEvent);
 
 		return membershipEvent.eventId;
 	}

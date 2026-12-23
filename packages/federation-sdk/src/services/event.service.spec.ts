@@ -67,6 +67,7 @@ function buildService(roomVersion: RoomVersion, storedEvent: Pdu) {
 		null as never,
 		null as never,
 		null as never,
+		null as never,
 	);
 
 	return { service, captured };
@@ -176,6 +177,8 @@ describe('processIncomingPDUs', () => {
 					calls.staged++;
 				},
 			} as never,
+			null as never,
+			null as never,
 			null as never,
 		);
 
@@ -376,6 +379,7 @@ describe('processIncomingPDUs', () => {
 			{ create: async (eventId: EventID) => staged.push(eventId) } as unknown as EventStagingRepository,
 			null as never,
 			null as never,
+			null as never,
 		);
 
 		await service.processIncomingPDUs(origin, [await sign(create), await sign(message)]);
@@ -421,6 +425,7 @@ describe('processIncomingPDUs', () => {
 			{ create: async (eventId: EventID) => staged.push(eventId) } as unknown as EventStagingRepository,
 			null as never,
 			null as never,
+			null as never,
 		);
 
 		await service.processIncomingPDUs(origin, [{ ...hashed, signatures } as Pdu]);
@@ -445,7 +450,7 @@ describe('authorizeAndPersist', () => {
 		'10',
 	);
 
-	function buildPersistingService(handlePdu: StateService['handlePdu']) {
+	function buildPersistingService(persistPdu: StateService['persistPdu']) {
 		const notify = mock(async () => undefined);
 		const markSticky = mock(async (): Promise<number | undefined> => undefined);
 		const catchUpIfNewServer = mock(async () => undefined);
@@ -454,24 +459,26 @@ describe('authorizeAndPersist', () => {
 		const service = new EventService(
 			null as never,
 			null as never,
-			{ handlePdu } as unknown as StateService,
+			{ persistPdu } as unknown as StateService,
 			null as never,
 			null as never,
 			null as never,
 			null as never,
 			{ notify } as unknown as EventNotifierService,
 			{ markSticky, catchUpIfNewServer, endStickinessOfRedacted } as unknown as StickyEventService,
+			null as never,
 		);
 
 		return { service, notify, markSticky, catchUpIfNewServer, endStickinessOfRedacted };
 	}
 
-	it('notifies an event once it is persisted', async () => {
-		const { service, notify } = buildPersistingService(async () => undefined);
+	it('notifies with the state resolved at admission', async () => {
+		const state = new Map([[callMember.getUniqueStateIdentifier(), callMember]]);
+		const { service, notify } = buildPersistingService(async () => state);
 
 		await service.authorizeAndPersist(callMember);
 
-		expect(notify).toHaveBeenCalledWith(callMember, {});
+		expect(notify).toHaveBeenCalledWith(callMember, { state, sticky: undefined });
 	});
 
 	it('notifies a sticky event with when its stickiness ends', async () => {
@@ -480,7 +487,7 @@ describe('authorizeAndPersist', () => {
 
 		await service.authorizeAndPersist(callMember, 1732999154000);
 
-		expect(notify).toHaveBeenCalledWith(callMember, { sticky: { expiresAt: 1733002754000 } });
+		expect(notify).toHaveBeenCalledWith(callMember, { state: undefined, sticky: { expiresAt: 1733002754000 } });
 	});
 
 	it('records the stickiness of an event against when it was received', async () => {

@@ -213,8 +213,7 @@ export const internalRequestPlugin = (app: Elysia) => {
 			if (!pdu) {
 				throw new Error('Failed to create persistent event from event');
 			}
-			await federationSDK.handlePdu(pdu);
-			void federationSDK.sendEventToAllServersInRoom(pdu);
+			await federationSDK.sendEventToAllServersInRoom(pdu);
 			return { event_id: pdu.eventId, event: pdu.event };
 		},
 		{

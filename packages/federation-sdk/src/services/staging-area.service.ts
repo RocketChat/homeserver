@@ -1,11 +1,6 @@
-import type { EventBase, EventStagingStore, Membership } from '@rocket.chat/federation-core';
-import { MessageType, createLogger, isRedactedEvent } from '@rocket.chat/federation-core';
-import {
-	PduPowerLevelsEventContent,
-	PersistentEventFactory,
-	RoomState,
-	StateResolverAuthorizationError,
-} from '@rocket.chat/federation-room';
+import type { EventBase, EventStagingStore } from '@rocket.chat/federation-core';
+import { createLogger } from '@rocket.chat/federation-core';
+import { PersistentEventFactory, StateResolverAuthorizationError } from '@rocket.chat/federation-room';
 import type { Pdu, RoomID, RoomVersion } from '@rocket.chat/federation-room';
 import { singleton } from 'tsyringe';
 
@@ -131,8 +126,8 @@ export class StagingAreaService {
 				} else {
 					this.logger.error({
 						msg: 'Error processing event, postponing event processing',
-						event,
-						err,
+						eventId: event._id,
+						errorType: err instanceof Error ? err.name : typeof err,
 					});
 				}
 			}

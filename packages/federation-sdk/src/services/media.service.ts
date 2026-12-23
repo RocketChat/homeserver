@@ -10,7 +10,12 @@ export class MediaService {
 
 	constructor(private readonly configService: ConfigService, private readonly federationRequest: FederationRequestService) {}
 
-	async downloadFromRemoteServer(serverName: string, mediaId: string): Promise<Buffer | null> {
+	async downloadFromRemoteServer(serverName: string, mediaId: string, maxBytes?: number): Promise<Buffer | null> {
+		if (maxBytes !== undefined) {
+			const endpoint = `/_matrix/federation/v1/media/download/${encodeURIComponent(mediaId)}`;
+			const response = await this.federationRequest.requestBinaryData('GET', serverName, endpoint, undefined, maxBytes);
+			return response.content;
+		}
 		const endpoints = [
 			`/_matrix/federation/v1/media/download/${mediaId}`,
 			`/_matrix/media/v3/download/${serverName}/${mediaId}`,
