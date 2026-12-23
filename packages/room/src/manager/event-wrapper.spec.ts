@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 
 import { PersistentEventFactory } from './factory';
 import type { RoomVersion } from './type';
-import type { EventID } from '../types/_common';
+import { type EventID, roomIdSchema, userIdSchema } from '../types/_common';
 import type { Pdu } from '../types/v3-11';
 
 function runTest(event: Parameters<typeof PersistentEventFactory.createFromRawEvent>[0], expected: any, roomVersion: RoomVersion = '10') {
@@ -10,6 +10,26 @@ function runTest(event: Parameters<typeof PersistentEventFactory.createFromRawEv
 }
 
 describe('[EventWrapper] Redaction', () => {
+	it.each(['10', '11', '12'])('keeps a redacted timeline predecessor addressable after storage in v%s', (version) => {
+		const original = PersistentEventFactory.createFromRawEvent(
+			{
+				type: 'm.room.message',
+				room_id: roomIdSchema.parse('!test:example.com'),
+				sender: userIdSchema.parse('@alice:example.com'),
+				origin_server_ts: 1234,
+				depth: 5,
+				prev_events: [],
+				auth_events: [],
+				content: { msgtype: 'm.text', body: 'before the invite' },
+			},
+			version,
+		);
+		const redacted = PersistentEventFactory.createFromRawEvent(original.redactedEvent as Pdu, version);
+		expect(redacted.eventId).toBe(original.eventId);
+		expect(redacted.event.content).toEqual({});
+		expect(PersistentEventFactory.createFromRawEvent(redacted.event, version).eventId).toBe(original.eventId);
+	});
+
 	it('minimal', () => {
 		runTest(
 			{

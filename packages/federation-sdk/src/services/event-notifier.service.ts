@@ -1,22 +1,45 @@
 import { createLogger } from '@rocket.chat/federation-core';
-import type { PersistentEventBase, UserID } from '@rocket.chat/federation-room';
+import type { PduForType, PersistentEventBase, State, UserID } from '@rocket.chat/federation-room';
 import { RoomState } from '@rocket.chat/federation-room';
 import { singleton } from 'tsyringe';
 
+import { E2EEService } from './e2ee.service';
 import { EventEmitterService } from './event-emitter.service';
 import { StateService } from './state.service';
 import { findAllowedRedactionTarget, isNotifiableEdit } from '../utils/event-relations';
+
+function isVerificationCandidate(event: PersistentEventBase) {
+	if (event.type !== 'm.room.message') return event.type.startsWith('m.key.verification.');
+	const { msgtype }: Record<string, unknown> = event.getContent();
+	return typeof msgtype === 'string' && msgtype.startsWith('m.key.verification.');
+}
 
 @singleton()
 export class EventNotifierService {
 	private readonly logger = createLogger('EventNotifierService');
 
-	constructor(private readonly eventEmitterService: EventEmitterService, private readonly stateService: StateService) {}
+	constructor(
+		private readonly eventEmitterService: EventEmitterService,
+		private readonly stateService: StateService,
+		private readonly e2ee: E2EEService,
+	) {}
 
-	async notify(event: PersistentEventBase, { sticky }: { sticky?: { expiresAt: number } } = {}) {
+	private isNotifiableEncryptedRelation(event: PersistentEventBase) {
+		if (event.event.unsigned?.redacted_because) return false;
+		const content = event.getContent<PduForType<'m.room.encrypted'>['content']>();
+		if (content['m.relates_to']?.rel_type === 'm.thread') return this.stateService.isValidEncryptedThread(event);
+		return isNotifiableEdit(event, this.stateService);
+	}
+
+	async notify(event: PersistentEventBase, { sticky, state }: { sticky?: { expiresAt: number }; state?: State } = {}) {
 		const { eventId, roomId } = event;
 
 		this.logger.debug(`Notifying clients about event ${eventId}`);
+
+		// In encrypted rooms even the clear verification request's fallback body is control data, not chat.
+		if (isVerificationCandidate(event) && (await this.e2ee.notifyVerification(event, state))) {
+			return;
+		}
 
 		switch (true) {
 			case event.event.type === 'm.room.create':
@@ -43,8 +66,8 @@ export class EventNotifierService {
 				});
 				break;
 			case event.event.type === 'm.room.encrypted':
-				if (!(await isNotifiableEdit(event, this.stateService))) {
-					this.logger.warn({ eventId, sender: event.event.sender }, 'ignoring invalid replacement event');
+				if (!(await this.isNotifiableEncryptedRelation(event))) {
+					this.logger.warn({ eventId, sender: event.event.sender }, 'ignoring invalid encrypted relation');
 					return;
 				}
 				await this.eventEmitterService.emit('homeserver.matrix.encrypted', {
@@ -66,10 +89,12 @@ export class EventNotifierService {
 					return;
 				}
 
+				const replacementOf = await this.stateService.getEncryptedReplacementTarget(redacts);
 				await this.eventEmitterService.emit('homeserver.matrix.redaction', {
 					event_id: eventId,
 					event: event.event,
 					redacts,
+					...(replacementOf && { replacementOf }),
 				});
 				break;
 			}

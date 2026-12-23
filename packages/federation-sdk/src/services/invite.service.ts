@@ -103,11 +103,7 @@ export class InviteService {
 
 		// if user invited belongs to our server
 		if (invitedServer === this.configService.serverName) {
-			await stateService.handlePdu(inviteEvent);
-
-			// let all servers know of this state change
-			// without it join events will not be processed if /event/{eventId} causes problems
-			void federationService.sendEventToAllServersInRoom(inviteEvent);
+			await federationService.sendEventToAllServersInRoom(inviteEvent);
 
 			return {
 				event_id: inviteEvent.eventId,
@@ -121,12 +117,10 @@ export class InviteService {
 		// get signed invite event
 		const inviteResponse = await federationService.inviteUser(inviteEvent, roomVersion);
 
-		// try to save
-		// can only invite if already part of the room
-		await stateService.handlePdu(PersistentEventFactory.createFromRawEvent(inviteResponse.event, roomVersion));
-
-		// let everyone else know
-		void federationService.sendEventToAllServersInRoom(inviteEvent, [invitedServer]);
+		const signedInvite = PersistentEventFactory.createFromRawEvent(inviteResponse.event, roomVersion);
+		if (signedInvite.eventId !== inviteEvent.eventId) throw new Error('Remote server returned a different invite');
+		// The invite handshake alone does not update a participating server's room state.
+		await federationService.sendEventToAllServersInRoom(signedInvite);
 
 		return {
 			event_id: inviteEvent.eventId,

@@ -10,6 +10,7 @@ import {
 	PersistentEventBase,
 	PersistentEventFactory,
 	RejectCode,
+	RejectCodes,
 	RoomID,
 	RoomState,
 	RoomVersion,
@@ -25,12 +26,22 @@ import {
 	resolveStateV2Plus,
 	roomServerName,
 } from '@rocket.chat/federation-room';
+import type { ClientSession } from 'mongodb';
 import { delay, inject, singleton } from 'tsyringe';
 
 import { ConfigService } from './config.service';
 import type { EventNotifierService } from './event-notifier.service';
-import { EventRepository, getStoredRoomId } from '../repositories/event.repository';
+import { MatrixError } from '../matrix-error';
+import { type EventAdmission, EventRepository, getStoredRoomId } from '../repositories/event.repository';
 import { StateGraphRepository } from '../repositories/state-graph.repository';
+import {
+	encryptedReplacement,
+	encryptedReply,
+	encryptedThread,
+	isRedactionAllowed,
+	localEncryptedReplacement,
+} from '../utils/event-relations';
+import { pendingCancellation, verificationAdmission, verificationPeer } from '../utils/room-verification';
 import { getStickyExpiresAt } from '../utils/sticky';
 
 type StrippedEvent = {
@@ -44,14 +55,7 @@ type StrippedEvent = {
  * event -> state id -> state map -> state service
  */
 
-function yieldPairs<T>(list: T[]): [T, T][] {
-	const pairs = [] as [T, T][];
-	for (let i = 1; i < list.length; i++) {
-		pairs.push([list[i - 1], list[i]]);
-	}
-
-	return pairs;
-}
+export class DuplicateRoomEventError extends Error {}
 
 export class PartialStateResolutionError extends Error {
 	constructor(event: PersistentEventBase) {
@@ -151,22 +155,79 @@ export class StateService {
 		this.logger.info({ state: printableState }, label);
 	}
 
-	private async updateNextEventReferencesWithEvent(event: PersistentEventBase) {
-		await this.eventRepository.updateNextEventReferences(event.eventId, event.getPreviousEventIds());
+	private async addToRoomGraph(event: PersistentEventBase, stateId: StateID, admission?: EventAdmission) {
+		const result = await this.eventRepository.insertOrUpdateEventWithStateId(
+			event.roomId,
+			event.eventId,
+			event.event,
+			stateId,
+			event.isPartial(),
+			admission,
+		);
+		if (admission && !result.upsertedCount) throw new DuplicateRoomEventError('Matrix event already stored');
+		await this.eventRepository.updateNextEventReferences(event.eventId, event.getPreviousEventIds(), admission?.session);
 	}
 
-	// addToRoomGraph does two things
-	// 1. persists the event if not already persisted
-	// 2. marks the event as forward extremity for the room
-	private async addToRoomGraph(event: PersistentEventBase, stateId: StateID) {
-		await this.eventRepository.insertOrUpdateEventWithStateId(event.roomId, event.eventId, event.event, stateId, event.isPartial());
+	/** Missing state is not evidence that the viewer was outside the room. */
+	async getEncryptedHistoryAbsences(roomId: string, userId: string, eventIds: string[]): Promise<string[]> {
+		const originals = await this.eventRepository.encryptedOriginalStates(roomId, eventIds as EventID[]);
+		if (!originals.length) return [];
 
-		await this.updateNextEventReferencesWithEvent(event);
+		const stateIds = new Set(originals.map(({ stateId }) => stateId));
+		const members = await this.stateRepository.membershipAtStates(roomId, userId, [...stateIds]);
+		if (!members.length) return [];
+
+		const membershipIds = new Set(members.map(({ eventId }) => eventId));
+		const absent = new Set(await this.eventRepository.nonJoinedMembershipIds(roomId, userId, [...membershipIds]));
+		const outside = new Set<StateID>();
+		for (const { _id, eventId } of members) {
+			if (absent.has(eventId)) outside.add(_id);
+		}
+		return originals.filter(({ stateId }) => outside.has(stateId)).map(({ _id }) => _id);
+	}
+
+	async getLatestEncryptedReplacement(roomId: string, originalEventId: string, sender: string) {
+		const row = await this.eventRepository.latestEncryptedReplacement(roomId, originalEventId as EventID, sender);
+		if (!row) return;
+		return {
+			eventId: row._id as string,
+			sender,
+			originServerTs: row.event.origin_server_ts,
+			content: encryptedReplacement.parse(row.event.content),
+		};
+	}
+
+	getEncryptedReplacementTarget(id: EventID) {
+		return this.eventRepository.encryptedReplacementTarget(id);
+	}
+
+	async getEncryptedEventReceipt(id: string, digest: string) {
+		if (!id || !digest) throw new MatrixError('M_INVALID_PARAM', 'Invalid Matrix message receipt');
+		const record = await this.eventRepository.findAdmission(id);
+		if (!record) return null;
+		if (record.admission.digest !== digest) throw new MatrixError('M_RECEIPT_CONFLICT', 'Conflicting Matrix message receipt');
+		return { eventId: record._id, originServerTs: record.event.origin_server_ts };
+	}
+
+	/** A receipt prevents a second send, but it does not grant ongoing access to a verification. */
+	async authorizeVerificationReceipt(
+		roomId: RoomID,
+		eventId: EventID,
+		sender: UserID,
+		peer: string,
+		authorize: (state: State, session: ClientSession) => Promise<void>,
+	) {
+		const version = await this.getRoomVersion(roomId);
+		await this.eventRepository.withVerificationReceipt(roomId, eventId, sender, peer, async (pdu, session) => {
+			const state = await this._mergeDivergentBranches(roomId, version, session);
+			await checkEventAuthWithState(PersistentEventFactory.createFromRawEvent(pdu, version), state, this._getStore(version, session));
+			await authorize(state, session);
+		});
 	}
 
 	// at event isalways the stateId referenced for that event
-	private async getStateIdAtEvent(event: PersistentEventBase) {
-		const stateId = await this.eventRepository.findStateIdByEventId(event.eventId);
+	private async getStateIdAtEvent(event: PersistentEventBase, session?: ClientSession) {
+		const stateId = await this.eventRepository.findStateIdByEventId(event.eventId, session);
 		if (!stateId) {
 			throw new Error(`Event ${event.eventId} not found in db, failed to fidn associated state id`);
 		}
@@ -228,10 +289,10 @@ export class StateService {
 		return pdu;
 	}
 
-	public _getStore(roomVersion: RoomVersion): EventStore {
+	public _getStore(roomVersion: RoomVersion, session?: ClientSession): EventStore {
 		const cache = new Map<string, PersistentEventBase>();
 
-		return {
+		const store: EventStore = {
 			getEvents: async (eventIds: EventID[]): Promise<PersistentEventBase[]> => {
 				if (eventIds.length === 0) {
 					return [];
@@ -251,7 +312,7 @@ export class StateService {
 					toFind.push(eventId);
 				}
 
-				const resultEventsCursor = this.eventRepository.findByIds(toFind);
+				const resultEventsCursor = this.eventRepository.findByIds(toFind, session);
 				const resultEvents = await resultEventsCursor.toArray();
 				const eventsFromStore = resultEvents.map((event) => {
 					const e = PersistentEventFactory.createFromRawEvent(event.event, roomVersion);
@@ -263,6 +324,17 @@ export class StateService {
 				});
 
 				return events.concat(eventsFromStore);
+			},
+		};
+		if (!session) return store;
+
+		// The resolver can request several chains concurrently, but a transaction has one operation in flight.
+		let previous: Promise<PersistentEventBase[]> | undefined;
+		return {
+			getEvents(ids) {
+				const load = () => store.getEvents(ids);
+				previous = previous ? previous.then(load) : load();
+				return previous;
 			},
 		};
 	}
@@ -347,14 +419,14 @@ export class StateService {
 		return state;
 	}
 
-	private async buildStateFromStateMap(stateMap: Map<StateMapKey, EventID>, roomVersion: RoomVersion) {
+	private async buildStateFromStateMap(stateMap: Map<StateMapKey, EventID>, roomVersion: RoomVersion, session?: ClientSession) {
 		if (stateMap.size === 0) {
 			throw new Error('State map is empty, cannot build state');
 		}
 
 		const eventIds = stateMap.values().toArray();
 
-		const events = await this.eventRepository.findByIds(eventIds).toArray();
+		const events = await this.eventRepository.findByIds(eventIds, session).toArray();
 		const state: State = new Map();
 		for (const event of events) {
 			const e = PersistentEventFactory.createFromRawEvent(event.event, roomVersion);
@@ -504,15 +576,15 @@ export class StateService {
 		return previousStateId;
 	}
 
-	private async _neeedsProcessing<P extends PersistentEventBase>(event: P): Promise<P | null> {
-		const record = await this.eventRepository.findById(event.eventId);
+	private async _neeedsProcessing<P extends PersistentEventBase>(event: P, session?: ClientSession): Promise<P | null> {
+		const record = await this.eventRepository.findById(event.eventId, session);
 		if (record?.partial) {
 			// event is saved and is partial, pass it
 			event.setPartial(true);
 			return event;
 		}
 
-		const previousEvents = await this.eventRepository.findByIds(event.getPreviousEventIds()).toArray();
+		const previousEvents = await this.eventRepository.findByIds(event.getPreviousEventIds(), session).toArray();
 		if (previousEvents.length !== event.getPreviousEventIds().length) {
 			// if we don't have all the previous events now, this is a partial state
 			event.setPartial(true);
@@ -540,22 +612,22 @@ export class StateService {
 		return event;
 	}
 
-	async isRoomStatePartial(roomId: RoomID) {
-		const events = await this.eventRepository.findLatestEvents(roomId);
+	async isRoomStatePartial(roomId: RoomID, session?: ClientSession) {
+		const events = await this.eventRepository.findLatestEvents(roomId, session);
 		const stateIds = new Set(events.map((e) => e.stateId));
 		switch (stateIds.size) {
 			case 0:
 				return false;
 			case 1: {
 				const stateId = stateIds.values().toArray().pop();
-				const delta = stateId && (await this.stateRepository.findOneById(stateId));
+				const delta = stateId && (await this.stateRepository.findOneById(stateId, session));
 				if (!delta) {
 					throw new Error(`No delta found for ${stateId}`);
 				}
 				return delta.partial;
 			}
 			default: {
-				const deltas = await this.stateRepository.findByStateIds(stateIds.values().toArray());
+				const deltas = this.stateRepository.findByStateIds(stateIds.values().toArray(), session);
 
 				for await (const delta of deltas) {
 					if (delta.partial) {
@@ -572,26 +644,163 @@ export class StateService {
 	// implements spec:https://spec.matrix.org/v1.12/server-server-api/#checks-performed-on-receipt-of-a-pdu
 	// TODO: this is not state related, can and should accept timeline events too, move to event service?
 	async handlePdu<P extends PersistentEventBase>(pdu: P): Promise<void> {
+		await this.persistPdu(pdu);
+	}
+
+	/** Ordinary replies are timeline originals, so they can also start a thread. */
+	private isThreadRoot(relation: unknown) {
+		return relation === undefined || encryptedReply.shape['m.relates_to'].safeParse(relation).success;
+	}
+
+	private async isValidEncryptedReply(event: PersistentEventBase, session: ClientSession) {
+		if (!event.isTimelineEvent() || event.rejected) return false;
+		const targetId = encryptedReply.safeParse(event.getContent()).data?.['m.relates_to']['m.in_reply_to'].event_id;
+		if (!targetId || targetId === event.eventId) return false;
+		const target = await this.eventRepository.encryptedThreadTarget(event.roomId, targetId, session);
+		return !!target && (this.isThreadRoot(target.relation) || encryptedThread.shape['m.relates_to'].safeParse(target.relation).success);
+	}
+
+	/** The root anchors a thread even when an inbound quote is no longer available. */
+	async isValidEncryptedThread(event: PersistentEventBase, session?: ClientSession) {
+		if (!event.isTimelineEvent() || event.rejected) return false;
+		const relation = encryptedThread.safeParse(event.getContent()).data?.['m.relates_to'];
+		if (!relation || relation.event_id === event.eventId) return false;
+		const targetId = relation['m.in_reply_to']?.event_id;
+		if (session && (!targetId || relation.is_falling_back === undefined)) return false;
+		if (targetId === event.eventId) return false;
+		const root = await this.eventRepository.encryptedThreadTarget(event.roomId, relation.event_id, session);
+		if (!root || !this.isThreadRoot(root.relation)) return false;
+		if (!targetId || targetId === relation.event_id) return true;
+		const target = await this.eventRepository.encryptedThreadTarget(event.roomId, targetId, session);
+		if (target) return encryptedThread.shape['m.relates_to'].safeParse(target.relation).data?.event_id === relation.event_id;
+		if (session || relation.is_falling_back !== false) return false;
+
+		const stored = await this.eventRepository.findById(targetId);
+		return (
+			!stored ||
+			(stored.event.room_id === event.roomId && stored.event.type === 'm.room.encrypted' && !!stored.event.unsigned?.redacted_because)
+		);
+	}
+
+	/** Inbound edits may precede the original; local senders must already have a live target. */
+	private async validateEncryptedRelation(event: PersistentEventBase, session?: ClientSession) {
+		const content = event.getContent<PduForType<'m.room.encrypted'>['content']>();
+		const relation = content['m.relates_to'];
+		if (relation?.rel_type !== 'm.replace') {
+			if (!session || relation === undefined) return;
+			const thread = relation?.rel_type === 'm.thread';
+			if (!thread && relation?.rel_type && relation['m.in_reply_to'] === undefined) return;
+			if (thread ? await this.isValidEncryptedThread(event, session) : await this.isValidEncryptedReply(event, session)) return;
+
+			const reason = thread ? 'Invalid encrypted Matrix thread' : 'Invalid encrypted Matrix reply';
+			event.reject(RejectCodes.ValidationError, reason);
+			throw new StateResolverAuthorizationError(RejectCodes.ValidationError, { rejectedEvent: event, reason });
+		}
+
+		const schema = session ? localEncryptedReplacement : encryptedReplacement;
+		const parsed = schema.safeParse(content);
+		const target = parsed.data?.['m.relates_to'].event_id as EventID | undefined;
+		if (target && event.isTimelineEvent() && !event.rejected) {
+			if (!session || (await this.eventRepository.fenceEncryptedOriginal(session, event.roomId, target, event.sender))) return target;
+		}
+		if (session) {
+			const reason = 'Invalid encrypted Matrix replacement';
+			event.reject(RejectCodes.ValidationError, reason);
+			throw new StateResolverAuthorizationError(RejectCodes.ValidationError, { rejectedEvent: event, reason });
+		}
+	}
+
+	private async redactEncryptedTarget(redaction: PersistentEventBase, target: PersistentEventBase, session?: ClientSession) {
+		const allowed = await isRedactionAllowed(redaction, target, {
+			getStateBeforeEvent: (event) => this.getStateBeforeEvent(event, session),
+		});
+		const targetId = redaction.getRedacts();
+		if (!allowed || !targetId) return false;
+
+		const redacted = target.redactedEvent;
+		redacted.unsigned = { ...redacted.unsigned, redacted_because: redaction.event };
+		await this.eventRepository.redactEvent(targetId, redacted as Pdu, session);
+		return true;
+	}
+
+	private async applyEncryptedRedaction(event: PersistentEventBase, session?: ClientSession) {
+		const target = event.getRedacts();
+		if (!target || event.isState()) return;
+		let row = await this.eventRepository.findById(target, session);
+		if (!row) {
+			await this.eventRepository.deferRedaction(event.eventId, target, session);
+			if (session) return;
+			// A sibling may have arrived between the first lookup and the pending marker.
+			row = await this.eventRepository.findById(target);
+		}
+		if (
+			row?.event.type !== 'm.room.encrypted' ||
+			row.rejectCode ||
+			row.event.room_id !== event.roomId ||
+			row.event.unsigned?.redacted_because
+		)
+			return;
+		await this.redactEncryptedTarget(event, PersistentEventFactory.createFromRawEvent(row.event, event.version), session);
+	}
+
+	/** Sibling events can arrive in either order. Never announce a revision already removed by a permitted redaction. */
+	private async applyEarlierRedaction(event: PersistentEventBase) {
+		for await (const row of this.eventRepository.pendingRedactions(event.roomId, event.eventId)) {
+			const redaction = PersistentEventFactory.createFromRawEvent(row.event, event.version);
+			if (await this.redactEncryptedTarget(redaction, event)) {
+				event.setUnsigned('redacted_because', row.event);
+				return;
+			}
+		}
+	}
+
+	private async releaseInvitedVerification(event: PersistentEventBase, auth: PersistentEventBase[], state: State, session?: ClientSession) {
+		if (!event.isMembershipEvent() || event.getMembership() !== 'join' || event.sender !== event.stateKey) return;
+		if (event.origin !== this.configService.serverName) return;
+		const invite = auth.find((e) => e.isMembershipEvent() && e.stateKey === event.sender && e.getMembership() === 'invite');
+		if (!invite || verificationPeer(state, event.sender) !== invite.sender) return;
+		await this.eventRepository.releaseInvitedVerification(event.roomId, invite.eventId, invite.sender, event.sender, session);
+	}
+
+	/** Inbound processing never starts delivery. Explicit relay may recover an accepted event from an older writer. */
+	async persistPdu(pdu: PersistentEventBase, admission?: EventAdmission): Promise<State | undefined> {
+		const session = admission?.session;
 		if (pdu.isCreateEvent()) {
 			this.logger.debug({ eventId: pdu.eventId }, 'handling create event');
 			checkEventAuthWithoutState(pdu, []);
 
-			const stateId = await this.stateRepository.createDelta(pdu, '' as StateID);
+			const stateId = await this.stateRepository.createDelta(pdu, '' as StateID, session);
 
-			await this.addToRoomGraph(pdu, stateId);
+			await this.addToRoomGraph(pdu, stateId, admission);
 
 			return;
 		}
 
-		const event = await this._neeedsProcessing(pdu);
+		const replacementOf = pdu.type === 'm.room.encrypted' ? await this.validateEncryptedRelation(pdu, session) : undefined;
+
+		const event = await this._neeedsProcessing(pdu, session);
 		if (!event) {
-			this.logger.debug({ eventId: pdu.eventId }, 'event saved and not in partial state, skipping processing');
-			return;
+			if (admission?.receipt) throw new DuplicateRoomEventError('Matrix event already stored');
+			if (!session) return;
+
+			// A resident may relay a remote user's own join or leave, not arbitrary inbound traffic.
+			if (pdu.origin !== this.configService.serverName) {
+				if (!pdu.isMembershipEvent() || pdu.sender !== pdu.stateKey) return;
+				const membership = pdu.getMembership();
+				if (membership !== 'join' && membership !== 'leave') return;
+			}
+			const stored = await this.eventRepository.claimStoredRelay(pdu.eventId, session);
+			if (!stored) return;
+			if (PersistentEventBase.getContentHashString(stored.event) !== pdu.getContentHashString()) {
+				throw new DuplicateRoomEventError('Stored Matrix event no longer matches the relay');
+			}
+			// Later joins must not expand the audience for a historical event.
+			return this.getStateAtStateId(stored.stateId, pdu.version, session);
 		}
 
-		this.logger.debug({ eventId: event.eventId, ...this.stripEvent(event) }, 'handling pdu');
+		this.logger.debug({ eventId: event.eventId, type: event.type }, 'handling pdu');
 
-		if (await this.isRoomStatePartial(event.roomId)) {
+		if (await this.isRoomStatePartial(event.roomId, session)) {
 			throw new PartialStateResolutionError(event);
 		}
 
@@ -602,7 +811,7 @@ export class StateService {
 		// 3. Passes hash checks, otherwise it is redacted before being processed further. same as 2
 		// 4. Passes authorization rules based on the event’s auth events, otherwise it is rejected.
 
-		const store = this._getStore(event.version);
+		const store = this._getStore(event.version, session);
 
 		const authEventIds = event.getAuthEventIds();
 		const authEvents = await store.getEvents(authEventIds);
@@ -622,7 +831,7 @@ export class StateService {
 			// and from v12 a listed m.room.create
 			checkEventAuthWithoutState(event, authEvents);
 
-			await checkEventAuthWithState(event, this.buildStateFromEvents(authEvents), this._getStore(event.version));
+			await checkEventAuthWithState(event, this.buildStateFromEvents(authEvents), store);
 		} catch (error) {
 			if (error instanceof StateResolverAuthorizationError) {
 				this.logger.warn({ error }, 'event not authorized');
@@ -634,7 +843,7 @@ export class StateService {
 				// for a state that doesn't NEED to have state
 				// latest events filter out rejected events anyway, therefore no need to be afraid of having no state id associated with an event here
 
-				await this.saveRejectedEvent(event, '' as StateID);
+				if (!admission) await this.saveRejectedEvent(event, '' as StateID);
 			}
 
 			throw error;
@@ -643,7 +852,10 @@ export class StateService {
 		this.logger.debug({ eventId: event.eventId }, 'event authorized against auth events');
 
 		// 5. Passes authorization rules based on the state before the event and store event, otherwise it is rejected.
-		await this._resolveStateAtEvent(event); // it is the assumption that this point forwards this event WILL have a state associated with it
+		const verification = await this._resolveStateAtEvent(event, admission);
+		if (admission?.verificationRecipient && verification?.recipient !== admission.verificationRecipient) {
+			throw new MatrixError('M_FORBIDDEN', 'Invalid Matrix verification audience at event');
+		}
 
 		/*
 		 * NOTE(Debdut):
@@ -677,15 +889,25 @@ export class StateService {
 		// 6. Passes authorization rules based on the current state of the room, otherwise it is “soft failed”.
 
 		// we in memory figure out what the state is NOW
-		const state = await this.getLatestRoomState(event.roomId);
+		const state = await this._mergeDivergentBranches(event.roomId, roomVersion, session);
 
 		if (state.get(event.getUniqueStateIdentifier())?.eventId === event.eventId) {
-			// linear, already accepted
-			return;
+			await this.releaseInvitedVerification(event, authEvents, state, session);
+			return state;
 		}
 
 		try {
-			await checkEventAuthWithState(event, state, this._getStore(roomVersion));
+			await checkEventAuthWithState(event, state, store);
+			if (verification) await this.eventRepository.acceptVerification(event.eventId, verification, session);
+			const cancelled = pendingCancellation(event);
+			if (cancelled) await this.eventRepository.cancelInvitedVerification(event.roomId, cancelled, event.sender, session);
+			if (event.type === 'm.room.redaction') {
+				await this.applyEncryptedRedaction(event, session);
+			} else if (event.type === 'm.room.encrypted') {
+				if (!session) await this.applyEarlierRedaction(event);
+				if (replacementOf) await this.eventRepository.acceptEncryptedReplacement(event.eventId, replacementOf, session);
+			}
+			return state;
 		} catch (error) {
 			if (error instanceof StateResolverAuthorizationError) {
 				// soft fail
@@ -696,9 +918,7 @@ export class StateService {
 					this.logger.warn({ eventId: event.eventId, roomId: event.roomId, sender: event.sender }, 'sticky event soft failed');
 				}
 				event.reject(error.code, error.reason, error.rejectedBy);
-				// event must have a state id by this point
-				const stateId = await this.getStateIdAtEvent(event);
-				await this.saveRejectedEvent(event, stateId);
+				if (!admission) await this.saveRejectedEvent(event, await this.getStateIdAtEvent(event));
 			}
 
 			throw error;
@@ -755,13 +975,13 @@ export class StateService {
 	// 	return servers.values().toArray();
 	// }
 
-	async getStateAtStateId(stateId: StateID, roomVersion: RoomVersion) {
-		const stateMap = await this.stateRepository.buildStateMapById(stateId);
+	async getStateAtStateId(stateId: StateID, roomVersion: RoomVersion, session?: ClientSession) {
+		const stateMap = await this.stateRepository.buildStateMapById(stateId, session);
 		if (!stateMap) {
 			throw new Error(`getStateAtStateId: no state map found for state id ${stateId}`);
 		}
 
-		return this.buildStateFromStateMap(stateMap, roomVersion);
+		return this.buildStateFromStateMap(stateMap, roomVersion, session);
 	}
 
 	// async getStateBeforeEvent(event: PersistentEventBase): Promise<State> {
@@ -818,8 +1038,8 @@ export class StateService {
 		}
 	}
 
-	private async _isSameChain(stateIds: StateID[]) {
-		const stateDocs = await this.stateRepository.findByStateIds(stateIds).toArray();
+	private async _isSameChain(stateIds: StateID[], session?: ClientSession) {
+		const stateDocs = await this.stateRepository.findByStateIds(stateIds, session).toArray();
 
 		const chainIds = new Set<string>();
 		const depths = new Set<number>();
@@ -832,74 +1052,46 @@ export class StateService {
 		return chainIds.size === 1 /* same chain */ && depths.size === stateIds.length /* no branches */;
 	}
 
-	private async _resolveState(stateIds: StateID[], roomVersion: RoomVersion): Promise<State> {
-		if (await this._isSameChain(stateIds)) {
+	private async _resolveState(stateIds: StateID[], roomVersion: RoomVersion, session?: ClientSession): Promise<State> {
+		if (await this._isSameChain(stateIds, session)) {
 			// pick the latest id from the chain, that's the state to use
-			const latestDelta = await this.stateRepository.findLatestByStateIds(stateIds);
+			const latestDelta = await this.stateRepository.findLatestByStateIds(stateIds, session);
 			if (!latestDelta) {
 				throw new Error(`Failed to find latest state id from list ${stateIds}`);
 			}
 
-			const state = await this.getStateAtStateId(latestDelta._id, roomVersion);
-
-			return state;
+			return this.getStateAtStateId(latestDelta._id, roomVersion, session);
 		}
 
-		const stateLists = (await Promise.all(stateIds.values().map((stateId) => this.stateRepository.buildStateMapById(stateId)))).reduce(
-			(accum, curr) => {
-				if (curr) accum.push(curr);
-				return accum;
-			},
-			[] as Map<StateMapKey, EventID>[],
-		);
-
-		const states = await Promise.all(stateLists.map((eventIdList) => this.buildStateFromStateMap(eventIdList, roomVersion)));
-
-		const [state1, ...rest] = states;
-		const stateResRequired = [] as typeof states;
-		if (rest.every((state) => state.size === state1.size)) {
-			// determine first which ones truely diverge
-			const keys = state1.keys().toArray();
-			const paired = yieldPairs(states);
-			const firstPair = paired.shift();
-			if (!firstPair) {
-				// no state?
-				throw new Error('unreachable');
-			}
-
-			const [first, second] = firstPair;
-			if (!keys.every((key) => first.get(key)?.eventId === second.get(key)?.eventId)) {
-				// need resolution
-				stateResRequired.push(first, second);
-			}
-
-			for (const [first, second] of paired) {
-				if (!keys.every((key) => first.get(key)?.eventId === second.get(key)?.eventId)) {
-					// need resolution
-					stateResRequired.push(second);
-				}
-			}
+		let states: State[];
+		if (session) {
+			states = [];
+			// eslint-disable-next-line no-await-in-loop -- MongoDB forbids concurrent operations in one transaction.
+			for (const id of stateIds) states.push(await this.getStateAtStateId(id, roomVersion, session));
+		} else {
+			states = await Promise.all(stateIds.map((id) => this.getStateAtStateId(id, roomVersion)));
 		}
 
 		const state = await resolveStateV2Plus(
-			states, // FIXME: use required
-			this._getStore(roomVersion),
+			states,
+			this._getStore(roomVersion, session),
 			PersistentEventFactory.getCapabilities(roomVersion).stateResolution,
 		);
 
 		return state;
 	}
 
-	private async _resolveAndSaveState(stateIds: StateID[], roomVersion: RoomVersion) {
-		const state = await this._resolveState(stateIds, roomVersion);
+	private async _resolveAndSaveState(stateIds: StateID[], roomVersion: RoomVersion, session?: ClientSession) {
+		const state = await this._resolveState(stateIds, roomVersion, session);
 
-		const stateId = await this.stateRepository.createSnapshot(state.values().toArray());
+		const stateId = await this.stateRepository.createSnapshot(state.values().toArray(), session);
 
 		return { stateId, state };
 	}
 
-	async _resolveStateAtEvent(event: PersistentEventBase) {
-		const stateIdList = this.eventRepository.findStateIdsByEventIds(event.getPreviousEventIds());
+	async _resolveStateAtEvent(event: PersistentEventBase, admission?: EventAdmission) {
+		const session = admission?.session;
+		const stateIdList = this.eventRepository.findStateIdsByEventIds(event.getPreviousEventIds(), session);
 		const stateIds = new Set<StateID>();
 		for await (const record of stateIdList) {
 			stateIds.add(record.stateId);
@@ -925,19 +1117,19 @@ export class StateService {
 
 		// different stateids, may need to run state resolution
 		if (stateIds.size > 1) {
-			const { stateId, state } = await this._resolveAndSaveState(stateIds.values().toArray(), event.version);
+			const { stateId, state } = await this._resolveAndSaveState(stateIds.values().toArray(), event.version, session);
 
 			// save the event with this state
 			// this is more like "state before event"
 			// but for timeline events, it's all the same
-			await this.addToRoomGraph(event, stateId);
+			await this.addToRoomGraph(event, stateId, admission);
 			try {
-				await checkEventAuthWithState(event, state, this._getStore(event.version));
+				await checkEventAuthWithState(event, state, this._getStore(event.version, session));
 			} catch (error) {
 				if (error instanceof StateResolverAuthorizationError) {
 					event.reject(error.code, error.reason, error.rejectedBy);
 					// reject the event but save with the stateid already set, technically not needed anymore
-					await this.saveRejectedEvent(event, stateId);
+					if (!admission) await this.saveRejectedEvent(event, stateId);
 				}
 
 				throw error;
@@ -945,11 +1137,11 @@ export class StateService {
 
 			// move pointer forward for state events
 			if (event.isState()) {
-				const deltaId = await this.stateRepository.createDelta(event, stateId);
-				await this.eventRepository.updateStateId(event.eventId, deltaId);
+				const deltaId = await this.stateRepository.createDelta(event, stateId, session);
+				await this.eventRepository.updateStateId(event.eventId, deltaId, session);
 			}
 
-			return;
+			return verificationAdmission(event, state, stateId);
 		}
 
 		// one state, check auth against it
@@ -958,7 +1150,7 @@ export class StateService {
 		if (!stateId) {
 			throw new Error('unreachable');
 		}
-		const state = await this.getStateAtStateId(stateId, event.version);
+		const state = await this.getStateAtStateId(stateId, event.version, session);
 		const authState = new Map<StateMapKey, PersistentEventBase>();
 		for (const key of event.getAuthEventStateKeys()) {
 			const authEvent = state.get(key);
@@ -983,13 +1175,13 @@ export class StateService {
 				'auth events differ from event to our state, checking against state',
 			);
 			try {
-				await checkEventAuthWithState(event, authState, this._getStore(event.version));
+				await checkEventAuthWithState(event, authState, this._getStore(event.version, session));
 			} catch (error) {
 				if (error instanceof StateResolverAuthorizationError) {
 					this.logger.warn({ error }, 'event not authorized against state');
 					event.reject(error.code, error.reason, error.rejectedBy);
 					// same state, save against it
-					await this.saveRejectedEvent(event, stateId);
+					if (!admission) await this.saveRejectedEvent(event, stateId);
 				}
 
 				throw error;
@@ -1000,19 +1192,20 @@ export class StateService {
 
 		if (event.isTimelineEvent()) {
 			// associate the event with the "previous state"
-			await this.addToRoomGraph(event, stateId);
+			await this.addToRoomGraph(event, stateId, admission);
+			return verificationAdmission(event, state, stateId);
 		}
 
 		if (event.isState()) {
 			// forward the pointer
-			const deltaId = await this.stateRepository.createDelta(event, stateId);
-			await this.addToRoomGraph(event, deltaId);
+			const deltaId = await this.stateRepository.createDelta(event, stateId, session);
+			await this.addToRoomGraph(event, deltaId, admission);
 		}
 	}
 
-	async _mergeDivergentBranches(roomId: RoomID, roomVersion_?: RoomVersion) {
+	async _mergeDivergentBranches(roomId: RoomID, roomVersion_?: RoomVersion, session?: ClientSession) {
 		const roomVersion = roomVersion_ || (await this.getRoomVersion(roomId));
-		const records = await this.eventRepository.findLatestEvents(roomId);
+		const records = await this.eventRepository.findLatestEvents(roomId, session);
 		this.logger.debug({ roomId, events: records.map((r) => r._id) }, 'current latest events');
 		const stateIds = new Set<StateID>();
 		for (const record of records) {
@@ -1021,19 +1214,10 @@ export class StateService {
 
 		if (stateIds.size === 1) {
 			// all pointing to the same state, no need to merge
-			const stateIdArray = stateIds.values().toArray();
-
-			const stateId = stateIdArray[0];
-			const stateMap = await this.stateRepository.buildStateMapById(stateId);
-
-			if (!stateMap) {
-				throw new Error(`StateService: no state asccociated with ${stateId}`);
-			}
-
-			return this.buildStateFromStateMap(stateMap, roomVersion);
+			return this.getStateAtStateId(records[0].stateId, roomVersion, session);
 		}
 
-		const state = await this._resolveState(stateIds.values().toArray(), roomVersion);
+		const state = await this._resolveState(stateIds.values().toArray(), roomVersion, session);
 
 		// if a new event says any of these events to be a previous event, we need the correct state for the event.
 		// can not just update the state each events point to here, we must do it when a new event actually merges these branches
@@ -1042,16 +1226,11 @@ export class StateService {
 		return state;
 	}
 
-	async getStateBeforeEvent(event: PersistentEventBase) {
-		const stateId = await this.getStateIdAtEvent(event);
+	async getStateBeforeEvent(event: PersistentEventBase, session?: ClientSession) {
+		const stateId = await this.getStateIdAtEvent(event, session);
 
 		if (event.isTimelineEvent()) {
-			// same as state at event
-			const stateMap = await this.stateRepository.buildStateMapById(stateId);
-			if (!stateMap) {
-				throw new Error(`No state found for event ${event.eventId}`);
-			}
-			return this.buildStateFromStateMap(stateMap, event.version);
+			return this.getStateAtStateId(stateId, event.version, session);
 		}
 
 		if (!event.isState()) {

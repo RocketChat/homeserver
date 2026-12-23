@@ -90,7 +90,9 @@ export class ProfilesService {
 			});
 		}
 
-		if (!(await this.stateService.getLatestRoomState2(roomId)).isUserInvited(userId)) {
+		// The resident may already have committed send_join when the requesting server retries.
+		const state = await stateService.getLatestRoomState2(roomId);
+		if (!state.isUserInvited(userId) && !state.isUserInRoom(userId)) {
 			throw new Error(`User ${userId} is not invited`);
 		}
 

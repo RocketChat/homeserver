@@ -1,13 +1,21 @@
 import type { EventBase, BaseEDU } from '@rocket.chat/federation-core';
 import { createLogger } from '@rocket.chat/federation-core';
-import { EventID, Pdu, PersistentEventBase, PersistentEventFactory, extractDomainFromId } from '@rocket.chat/federation-room';
+import { EventID, Pdu, PersistentEventBase, PersistentEventFactory, type State, extractDomainFromId } from '@rocket.chat/federation-room';
+import type { ClientSession, Db } from 'mongodb';
 import { singleton } from 'tsyringe';
 
 import { ConfigService } from './config.service';
 import { FederationRequestService } from './federation-request.service';
 import { FederationSenderService } from './federation-sender.service';
 import { StateService } from './state.service';
+import type { AdmissionReceipt } from '../repositories/event.repository';
 import { FederationEndpoints, type MakeJoinResponse, type SendJoinResponse, type Version } from '../specs/federation-api';
+
+export type EncryptedAdmission = AdmissionReceipt & {
+	peers: string[];
+	verificationRecipient?: string;
+	authorize: (state: State, session: ClientSession, db: Db) => Promise<void>;
+};
 
 @singleton()
 export class FederationService {
@@ -180,32 +188,37 @@ export class FederationService {
 		});
 	}
 
-	async sendEventToAllServersInRoom(event: PersistentEventBase, omitDestinations: string[] = []): Promise<void> {
-		// TODO we need a map of rooms and destinations to avoid having to get rooms state just to send an event to all servers in the room.
-		const servers = await this.stateService.getServerSetInRoom(event.roomId);
-
-		// a membership change must also reach its target's server, which may not be in the room yet
-		if (event.isMembershipEvent() && event.stateKey) {
-			servers.add(extractDomainFromId(event.stateKey));
-		}
-
-		// Filter out the event origin, local server, and any additional omitted destinations
-		const destinations = Array.from(servers).filter(
-			(server) => server !== event.origin && server !== this.configService.serverName && !omitDestinations.includes(server),
-		);
-
-		if (destinations.length === 0) {
-			this.logger.debug(`No destinations to send event ${event.eventId}`);
-			return;
-		}
-
-		// Sign the event once before queuing
+	/** Do not expose a room event until its complete, signed fan-out is recoverable. */
+	async sendEventToAllServersInRoom(
+		event: PersistentEventBase,
+		omitDestinations: string[] = [],
+		admission?: EncryptedAdmission,
+	): Promise<void> {
 		await this.stateService.signEvent(event);
+		await this.federationSenderService.admitPDU(
+			event.event,
+			async (session, db) => {
+				const receipt = admission && { id: admission.id, digest: admission.digest };
+				const state = await this.stateService.persistPdu(event, {
+					session,
+					receipt,
+					verificationRecipient: admission?.verificationRecipient,
+				});
+				if (!state) return [];
+				if (admission) await admission.authorize(state, session, db);
 
-		this.logger.info(`Queueing event ${event.eventId} for ${destinations.length} destinations`);
-
-		// Queue the event for all destinations
-		this.federationSenderService.sendPDUToMultiple(destinations, event.event);
+				const servers = await this.stateService.getServerSetInRoom(event.roomId, state);
+				// Invitations go to joined servers only. A departure must reach even the last member's server.
+				if (event.isMembershipEvent() && event.stateKey && event.getMembership() !== 'invite') {
+					servers.add(extractDomainFromId(event.stateKey));
+				}
+				servers.delete(event.origin);
+				servers.delete(this.configService.serverName);
+				for (const server of omitDestinations) servers.delete(server);
+				return Array.from(servers);
+			},
+			admission?.peers,
+		);
 	}
 
 	async sendEDUToServers(edus: BaseEDU[], servers: string[]): Promise<void> {
@@ -221,7 +234,11 @@ export class FederationService {
 
 		// Queue EDUs for all destinations
 		// The per-destination queue will handle batching and retry logic
-		this.federationSenderService.sendEDUToMultiple(destinations, edus);
+		await this.federationSenderService.sendEDUToMultiple(destinations, edus);
+	}
+
+	retryDelivery(...args: Parameters<typeof this.federationSenderService.retryDelivery>) {
+		return this.federationSenderService.retryDelivery(...args);
 	}
 
 	/**
@@ -230,6 +247,6 @@ export class FederationService {
 	 * Should be called when receiving an incoming request from the remote server.
 	 */
 	notifyRemoteServerUp(serverName: string): void {
-		this.federationSenderService.notifyRemoteServerUp(serverName);
+		void this.federationSenderService.notifyRemoteServerUp(serverName);
 	}
 }

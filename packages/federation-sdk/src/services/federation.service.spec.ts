@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test';
+import { beforeEach, describe, expect, test } from 'bun:test';
 
 import { type Pdu, PersistentEventFactory } from '@rocket.chat/federation-room';
 
@@ -31,27 +31,35 @@ function stateEvent(type: string, stateKey: string, content: Record<string, unkn
 
 describe('FederationService.sendEventToAllServersInRoom', () => {
 	let service: FederationService;
-	let sendPDUToMultiple: ReturnType<typeof mock>;
+	let destinations: string[];
 
 	beforeEach(() => {
-		sendPDUToMultiple = mock(() => undefined);
-
+		destinations = [];
 		const configService = { serverName: LOCAL_SERVER } as unknown as ConfigService;
 		const stateService = {
-			getServerSetInRoom: mock(async () => new Set([LOCAL_SERVER, 'joined.example.com'])),
-			signEvent: mock(async (event: unknown) => event),
+			persistPdu: async () => new Map(),
+			getServerSetInRoom: async () => new Set([LOCAL_SERVER, 'joined.example.com']),
+			signEvent: async (event: unknown) => event,
 		} as unknown as StateService;
-		const federationSenderService = { sendPDUToMultiple } as unknown as FederationSenderService;
+		const federationSenderService = {
+			admitPDU: async (_pdu: Pdu, persist: () => Promise<string[]>) => {
+				destinations = await persist();
+			},
+		} as unknown as FederationSenderService;
 
 		service = new FederationService(configService, {} as FederationRequestService, stateService, federationSenderService);
 	});
 
-	const destinations = () => sendPDUToMultiple.mock.calls[0][0] as string[];
-
-	test('also sends a membership change to the server of the user it targets', async () => {
+	test('does not send room transactions to a server with only an invitation', async () => {
 		await service.sendEventToAllServersInRoom(stateEvent('m.room.member', '@bob:invited.example.com', { membership: 'invite' }));
 
-		expect(destinations().sort()).toEqual(['invited.example.com', 'joined.example.com']);
+		expect(destinations).toEqual(['joined.example.com']);
+	});
+
+	test('still sends the last member’s departure to their server', async () => {
+		await service.sendEventToAllServersInRoom(stateEvent('m.room.member', '@bob:departed.example.com', { membership: 'leave' }));
+
+		expect(destinations.sort()).toEqual(['departed.example.com', 'joined.example.com']);
 	});
 
 	test('sends a state event keyed by something other than a user id only to the servers in the room', async () => {
@@ -59,24 +67,24 @@ describe('FederationService.sendEventToAllServersInRoom', () => {
 			stateEvent('org.matrix.msc3401.call.member', `_${ALICE}_DEVICE_m.call`, { application: 'm.call' }),
 		);
 
-		expect(destinations()).toEqual(['joined.example.com']);
+		expect(destinations).toEqual(['joined.example.com']);
 	});
 
 	test('sends a state event keyed by a user id that is not a membership only to the servers in the room', async () => {
 		await service.sendEventToAllServersInRoom(stateEvent('org.example.profile', '@bob:elsewhere.example.com', {}));
 
-		expect(destinations()).toEqual(['joined.example.com']);
+		expect(destinations).toEqual(['joined.example.com']);
 	});
 
 	test('sends a state event whose key has no server part only to the servers in the room', async () => {
 		await service.sendEventToAllServersInRoom(stateEvent('m.rtc.slot', 'm.call#ROOM', {}));
 
-		expect(destinations()).toEqual(['joined.example.com']);
+		expect(destinations).toEqual(['joined.example.com']);
 	});
 
 	test('sends a state event with an empty key only to the servers in the room', async () => {
 		await service.sendEventToAllServersInRoom(stateEvent('m.room.topic', '', { topic: 'hello' }));
 
-		expect(destinations()).toEqual(['joined.example.com']);
+		expect(destinations).toEqual(['joined.example.com']);
 	});
 });

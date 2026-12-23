@@ -1,322 +1,232 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+
 import type { BaseEDU } from '@rocket.chat/federation-core';
-import { createLogger } from '@rocket.chat/federation-core';
-import type { Pdu } from '@rocket.chat/federation-room';
+import { encodeCanonicalJson } from '@rocket.chat/federation-crypto';
 
-import type { FederationRequestService } from '../services/federation-request.service';
-import { FederationEndpoints, type SendTransactionResponse, type Transaction } from '../specs/federation-api';
+import { isMatrixError, MatrixError } from '../matrix-error';
+import type { Delivery, KeyGrant, Lease, TransactionRepository } from '../repositories/transaction.repository';
+import { type FederationRequestService, FederationTransactionError } from '../services/federation-request.service';
+import { FederationEndpoints, type Transaction } from '../specs/federation-api';
 
-/**
- * Per-destination queue for sending PDUs and EDUs to a specific homeserver.
- * Implements retry logic with exponential backoff and batching of events.
- *
- * Configuration:
- * - Matrix spec constants (hardcoded):
- *   - MAX_PDUS_PER_TRANSACTION = 50
- *   - MAX_EDUS_PER_TRANSACTION = 100
- *
- * - Environment variables (configurable):
- *   - FEDERATION_OUTGOING_MAX_RETRIES: Max retry attempts (default: 10)
- *   - FEDERATION_OUTGOING_INITIAL_BACKOFF_MS: Initial backoff in milliseconds (default: 1000)
- *   - FEDERATION_OUTGOING_MAX_BACKOFF_MS: Maximum backoff in milliseconds (default: 3600000 = 1 hour)
- *   - FEDERATION_OUTGOING_BACKOFF_MULTIPLIER: Backoff multiplier for exponential backoff (default: 2)
- */
-
-interface QueuedPDU {
-	pdu: Pdu;
-	queuedAt: number;
+function positive(value: string | undefined, fallback: number) {
+	const number = Number(value);
+	return Number.isFinite(number) && number >= 1 ? number : fallback;
 }
 
-interface QueuedEDU {
-	edu: BaseEDU;
-	queuedAt: number;
+type Attempt = { lease: Lease } | { delivery: Delivery; authorize: () => Promise<void>; retry: boolean };
+
+export type KeyAuthorizer = (grant: KeyGrant, destination: string, edus: BaseEDU[]) => Promise<boolean>;
+
+class RevokedKey extends Error {}
+
+/** Only a matching receipt can authorize reconstruction of the pre-upgrade wire ID. */
+function legacyDirectMessage(txnId: string, edus: BaseEDU[], scope: string, digest: string | undefined) {
+	const [edu] = edus;
+	if (txnId.length !== 43 || edus.length !== 1 || edu.edu_type !== 'm.direct_to_device' || edu.content.message_id !== txnId.slice(0, 32)) {
+		return;
+	}
+	const json = encodeCanonicalJson([{ ...edu, content: { ...edu.content, message_id: txnId } }]);
+	if (createHash('sha256').update(json).update(scope).digest('base64url') === digest) return json;
 }
 
-// Matrix spec constants (hardcoded per spec)
-const MAX_PDUS_PER_TRANSACTION = 50;
-const MAX_EDUS_PER_TRANSACTION = 100;
-
-interface RetryConfig {
-	maxRetries: number;
-	initialBackoffMs: number;
-	maxBackoffMs: number;
-	backoffMultiplier: number;
-}
-
-/**
- * Get retry configuration from environment variables with sensible defaults
- */
-function getRetryConfigFromEnv(): RetryConfig {
-	return {
-		maxRetries: parseInt(process.env.FEDERATION_OUTGOING_MAX_RETRIES || '10', 10),
-		initialBackoffMs: parseInt(process.env.FEDERATION_OUTGOING_INITIAL_BACKOFF_MS || '1000', 10),
-		maxBackoffMs: parseInt(process.env.FEDERATION_OUTGOING_MAX_BACKOFF_MS || '3600000', 10), // 1 hour
-		backoffMultiplier: parseFloat(process.env.FEDERATION_OUTGOING_BACKOFF_MULTIPLIER || '2'),
-	};
-}
-
+/** An encrypted key is replayable only for its original room and devices. */
 export class PerDestinationQueue {
-	private logger;
+	private readonly initial = positive(process.env.FEDERATION_OUTGOING_INITIAL_BACKOFF_MS, 1000);
 
-	private pduQueue: QueuedPDU[] = [];
+	private readonly maximum = positive(process.env.FEDERATION_OUTGOING_MAX_BACKOFF_MS, 3600000);
 
-	private eduQueue: QueuedEDU[] = [];
-
-	private processing = false;
-
-	private retryCount = 0;
-
-	private nextRetryAt = 0;
-
-	private readonly retryConfig: RetryConfig;
-
-	private retryTimerId: NodeJS.Timeout | null = null;
-
-	// PDUs were given up on since the destination was last known to be reachable
-	private droppedPdus = false;
+	private readonly multiplier = positive(process.env.FEDERATION_OUTGOING_BACKOFF_MULTIPLIER, 2);
 
 	constructor(
-		private readonly destination: string,
-		private readonly origin: string,
-		private readonly requestService: FederationRequestService,
-		retryConfig?: Partial<RetryConfig>,
-		// called once the destination is reachable again after PDUs meant for it were dropped
-		private readonly onDroppedPdusRecovered?: () => void,
-	) {
-		// Load config from env vars, allow override for testing
-		const envConfig = getRetryConfigFromEnv();
-		this.retryConfig = { ...envConfig, ...retryConfig };
+		private readonly route: { origin: string; destination: string },
+		private readonly requests: FederationRequestService,
+		private readonly store: TransactionRepository,
+		private readonly authorizeKey?: KeyAuthorizer,
+	) {}
 
-		this.logger = createLogger('PerDestinationQueue').child({ destination });
-	}
-
-	/**
-	 * Enqueue a PDU for sending to the destination
-	 */
-	enqueuePDU(pdu: Pdu): void {
-		this.pduQueue.push({
-			pdu,
-			queuedAt: Date.now(),
-		});
-		this.logger.debug({ queueSize: this.pduQueue.length }, 'Enqueued PDU');
-		this.processQueue();
-	}
-
-	/**
-	 * Enqueue an EDU for sending to the destination
-	 */
-	enqueueEDU(edu: BaseEDU): void {
-		this.eduQueue.push({
-			edu,
-			queuedAt: Date.now(),
-		});
-		this.logger.debug({ queueSize: this.eduQueue.length }, 'Enqueued EDU');
-		this.processQueue();
-	}
-
-	/**
-	 * Check if the queue is empty
-	 */
-	isEmpty(): boolean {
-		return this.pduQueue.length === 0 && this.eduQueue.length === 0;
-	}
-
-	/**
-	 * Notify that the remote server is back online.
-	 * This clears the backoff and triggers immediate processing.
-	 */
-	notifyServerUp(): void {
-		this.logger.info('Remote server is back online, clearing backoff');
-		this.clearRetryTimer();
-		this.retryCount = 0;
-		this.nextRetryAt = 0;
-
-		this.reportRecovery();
-
-		// Trigger immediate processing if there are items in queue
-		if (!this.isEmpty()) {
-			void this.processQueue();
-		}
-	}
-
-	private reportRecovery(): void {
-		if (!this.droppedPdus) {
-			return;
-		}
-
-		this.droppedPdus = false;
-		this.onDroppedPdusRecovered?.();
-	}
-
-	/**
-	 * Clear any pending retry timer
-	 */
-	private clearRetryTimer(): void {
-		if (this.retryTimerId) {
-			clearTimeout(this.retryTimerId);
-			this.retryTimerId = null;
-		}
-	}
-
-	/**
-	 * Process the queue by sending batched transactions
-	 */
-	private async processQueue(): Promise<void> {
-		// Don't process if already processing or if we need to wait for retry
-		if (this.processing) {
-			return;
-		}
-
-		const now = Date.now();
-		if (this.nextRetryAt > now) {
-			// Already in backoff period, timer from handleRetry() will process the queue later
-			const waitTime = this.nextRetryAt - now;
-			this.logger.debug({ waitTimeMs: waitTime, nextRetryAt: this.nextRetryAt }, 'Still in backoff period, skipping');
-			return;
-		}
-
-		// Don't process if queue is empty
-		if (this.isEmpty()) {
-			return;
-		}
-
-		this.processing = true;
-
-		let shouldContinue = false;
-
+	async enqueueKey(txnId: string, edus: BaseEDU[], grant: KeyGrant) {
+		const json = encodeCanonicalJson(edus);
+		const scope = encodeCanonicalJson(grant);
+		const digest = createHash('sha256').update(json).update(scope).digest('base64url');
 		try {
-			// Batch PDUs and EDUs into a transaction
-			// Matrix spec: max 50 PDUs and 100 EDUs per transaction
-			const pdusToSend = this.pduQueue.slice(0, MAX_PDUS_PER_TRANSACTION).map((item) => item.pdu);
-			const edusToSend = this.eduQueue.slice(0, MAX_EDUS_PER_TRANSACTION).map((item) => item.edu);
-
-			this.logger.info({ pduCount: pdusToSend.length, eduCount: edusToSend.length }, 'Sending transaction');
-
-			await this.sendTransaction({
-				origin: this.origin,
-				origin_server_ts: Date.now(),
-				pdus: pdusToSend,
-				edus: edusToSend,
-			});
-
-			// Transaction successful, remove sent items from queue
-			this.pduQueue.splice(0, pdusToSend.length);
-			this.eduQueue.splice(0, edusToSend.length);
-
-			// Reset retry count on success
-			this.retryCount = 0;
-			this.nextRetryAt = 0;
-
-			this.reportRecovery();
-
-			this.logger.info('Successfully sent transaction');
-
-			// Mark that we should continue processing after finally block completes
-			shouldContinue = !this.isEmpty();
+			return await this.store.append(this.route, [{ kind: 'key', json, grant }], { txnId, digest, timestamp: Date.now() });
 		} catch (error) {
-			this.logger.error(
-				{
-					err: error,
-					retryCount: this.retryCount,
-				},
-				'Failed to send transaction',
-			);
+			if (!isMatrixError(error) || error.code !== 'M_TRANSACTION_CONFLICT') throw error;
+			const prior = await this.store.lookup(this.route, txnId);
+			if (!prior || !legacyDirectMessage(txnId, edus, scope, prior.digest)) throw error;
+			if (prior.cancelled) throw new MatrixError('M_TRANSACTION_CANCELLED', 'Matrix transaction cancelled');
+			return prior.acknowledged === true;
+		}
+	}
 
-			// Handle retry with exponential backoff
-			this.handleRetry();
+	/** A foreground operation may help the existing head, never overtake it or acknowledge another caller's request. */
+	async deliver(txnId: string, edus: BaseEDU[], client?: { revision: string; authorize: () => Promise<void> }) {
+		let json = encodeCanonicalJson(edus);
+		const digest = createHash('sha256')
+			.update(json)
+			.update(client?.revision ?? '')
+			.digest('base64url');
+		const delivery: Delivery = { txnId, digest, timestamp: Date.now() };
+		if (client) {
+			await this.store.prepare(this.route);
+		} else if (await this.store.append(this.route, [{ kind: 'update', json }], delivery)) {
+			return;
+		}
+
+		const deadline = Date.now() + 2500;
+		/* eslint-disable no-await-in-loop -- Recheck the head after each wait or dispatch before attempting delivery. */
+		for (;;) {
+			const prior = await this.store.lookup(this.route, txnId);
+			if (prior && prior.digest !== delivery.digest) {
+				const legacy = client && legacyDirectMessage(txnId, edus, client.revision, prior.digest);
+				if (!legacy || !prior.digest) throw new MatrixError('M_TRANSACTION_CONFLICT', 'Conflicting Matrix transaction');
+				json = legacy;
+				delivery.digest = prior.digest;
+			}
+			if (prior?.cancelled) throw new MatrixError('M_TRANSACTION_CANCELLED', 'Matrix transaction cancelled');
+			if (prior?.acknowledged) return;
+			const lane = await this.store.state(this.route);
+			if (!lane) throw new Error('Missing Matrix transaction lane');
+			const wait = (lane.due?.getTime() ?? 0) - Date.now();
+			if (lane.blocked === 'cancellation-refused') throw new Error('Matrix cancellation requires operator retry');
+			if (lane.blocked && (!client || prior?.sequence !== lane.head + 1) && !(lane.owner && wait > 0)) {
+				throw new Error('Matrix delivery blocked: original client transaction required');
+			}
+			if (wait > 0) {
+				if (Date.now() >= deadline || (!lane.owner && (!client || Date.now() + wait > deadline))) {
+					throw new Error('Matrix transaction pending');
+				}
+				await sleep(lane.owner ? Math.min(wait, 50) : wait);
+				continue;
+			}
+			if (Date.now() >= deadline) throw new Error('Matrix transaction pending');
+			if (client && (lane.head === lane.tail || lane.blocked)) {
+				if (prior) delivery.timestamp = prior.timestamp;
+				await this.send(
+					{ origin: this.route.origin, origin_server_ts: delivery.timestamp, pdus: [], edus: JSON.parse(json) },
+					{ delivery, authorize: client.authorize, retry: true },
+				);
+				return;
+			}
+			await this.dispatch();
+		}
+		/* eslint-enable no-await-in-loop */
+	}
+
+	async dispatch() {
+		const lease = await this.store.claim(this.route);
+		if (!lease) return false;
+		const { first, batch } = lease;
+		const pdus = [];
+		const edus = [];
+		for (const item of batch) {
+			if (item.cancelled) {
+				// RC-only compatibility option for peers that reject transactions with no events.
+				if (lease.barrier) edus.push({ edu_type: 'chat.rocket.transaction_barrier', content: {} });
+				continue;
+			}
+			if (!item.json) throw new Error('Missing Matrix transaction payload');
+			const value = JSON.parse(item.json);
+			if (item.kind === 'update' || item.kind === 'key') edus.push(...value);
+			else if (item.kind === 'pdu') pdus.push(value);
+			else edus.push(value);
+		}
+		return this.send({ origin: this.route.origin, origin_server_ts: first.timestamp, pdus, edus }, { lease });
+	}
+
+	private async send(transaction: Transaction, attempt: Attempt): Promise<boolean> {
+		let lease = 'lease' in attempt ? attempt.lease : undefined;
+		const txnId = 'delivery' in attempt ? attempt.delivery.txnId : attempt.lease.first.txnId;
+		const timeout = Math.min(30_000, positive(process.env.FEDERATION_OUTGOING_TIMEOUT_MS, 30_000));
+		const controller = new AbortController();
+		const { signal } = controller;
+		const expired = Promise.withResolvers<never>();
+		let refusalStatus: number | undefined;
+		const timer = setTimeout(() => {
+			controller.abort();
+			expired.reject(new Error('Matrix transaction timed out'));
+		}, timeout);
+		try {
+			const request = this.requests.makeSignedRequest({
+				domain: this.route.destination,
+				method: 'PUT',
+				uri: FederationEndpoints.sendTransaction(txnId),
+				signedBody: transaction,
+				maxResponseBytes: lease?.first.cancelled ? 16 * 1024 : undefined,
+				encrypted:
+					transaction.pdus.some((pdu) => pdu.type === 'm.room.encrypted') ||
+					transaction.edus?.some((edu) => edu.edu_type === 'm.direct_to_device'),
+				signal,
+				beforeSend: async () => {
+					if ('lease' in attempt) {
+						const { first } = attempt.lease;
+						if (first.kind === 'key' && !first.cancelled) {
+							if (!this.authorizeKey || !first.grant || !transaction.edus) throw new Error('Matrix key authorizer unavailable');
+							let allowed: boolean;
+							try {
+								allowed = await this.authorizeKey(first.grant, this.route.destination, transaction.edus);
+							} catch (error) {
+								if (
+									!isMatrixError(error) ||
+									!['M_FORBIDDEN', 'M_INVALID_SENDER', 'M_INACTIVE_DEVICE', 'M_STALE_REVISION'].includes(error.code)
+								) {
+									throw error;
+								}
+								allowed = false;
+							}
+							signal.throwIfAborted();
+							if (!allowed) throw new RevokedKey();
+						}
+						await this.store.renew(attempt.lease);
+						return;
+					}
+					await attempt.authorize();
+					signal.throwIfAborted();
+					lease = await this.store.claim(this.route, attempt.delivery);
+					if (!lease) throw new Error('Matrix transaction pending');
+				},
+			});
+			const response = await Promise.race([request, expired.promise]);
+			if (!lease || response.status !== 200) throw new Error('Matrix transaction not acknowledged');
+			if (lease.first.cancelled) {
+				// Only a complete response can establish either refusal or reconciliation.
+				await Promise.race([response.body(), expired.promise]);
+				refusalStatus = response.status;
+				const result = await response.json();
+				if (
+					!result ||
+					typeof result !== 'object' ||
+					'errcode' in result ||
+					'error' in result ||
+					!('pdus' in result) ||
+					!result.pdus ||
+					typeof result.pdus !== 'object' ||
+					Array.isArray(result.pdus) ||
+					Object.keys(result.pdus).length
+				) {
+					throw new Error('Invalid Matrix cancellation response');
+				}
+			}
+		} catch (error) {
+			clearTimeout(timer);
+			if (!lease) throw error;
+			if (error instanceof RevokedKey) return this.store.cancelKey(lease);
+			const delay = Math.ceil(Math.min(this.maximum, this.initial * this.multiplier ** lease.attempts));
+			if (lease.first.cancelled && error instanceof FederationTransactionError) {
+				const { status } = error;
+				if (status && status >= 400 && status < 500 && ![408, 425, 429].includes(status)) refusalStatus = status;
+			}
+			await this.store.retry(lease, delay, refusalStatus);
+			// A lost response must not strand an eligible device when the original request is still live.
+			if ('delivery' in attempt && attempt.retry && delay <= 2500) {
+				await sleep(delay);
+				return this.send(transaction, { ...attempt, retry: false });
+			}
+			throw error;
 		} finally {
-			this.processing = false;
+			clearTimeout(timer);
 		}
-
-		// Continue processing if there are more items (after finally has released the mutex)
-		if (shouldContinue) {
-			void this.processQueue();
-		}
-	}
-
-	/**
-	 * Send a transaction to the destination server
-	 */
-	private async sendTransaction(transaction: Transaction): Promise<SendTransactionResponse> {
-		const txnId = `${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-		const uri = FederationEndpoints.sendTransaction(txnId);
-
-		return this.requestService.put<SendTransactionResponse>(this.destination, uri, transaction);
-	}
-
-	private dropQueues(): void {
-		this.droppedPdus ||= this.pduQueue.length > 0;
-		this.pduQueue = [];
-		this.eduQueue = [];
-	}
-
-	/**
-	 * Handle retry logic with exponential backoff
-	 */
-	private handleRetry(): void {
-		this.retryCount++;
-
-		if (this.retryCount > this.retryConfig.maxRetries) {
-			this.logger.error(
-				{
-					maxRetries: this.retryConfig.maxRetries,
-					droppedPdus: this.pduQueue.length,
-					droppedEdus: this.eduQueue.length,
-				},
-				'Max retries reached, dropping events',
-			);
-			this.dropQueues();
-			this.retryCount = 0;
-			this.nextRetryAt = 0;
-			this.clearRetryTimer();
-			return;
-		}
-
-		// Calculate exponential backoff
-		const backoff = Math.min(
-			this.retryConfig.initialBackoffMs * Math.pow(this.retryConfig.backoffMultiplier, this.retryCount - 1),
-			this.retryConfig.maxBackoffMs,
-		);
-
-		// Check if backoff exceeds 1 hour threshold (per Synapse spec, should enter catch-up mode)
-		if (backoff >= 3600000) {
-			this.logger.warn(
-				{
-					destination: this.destination,
-					backoffMs: backoff,
-					pduQueueSize: this.pduQueue.length,
-					eduQueueSize: this.eduQueue.length,
-				},
-				'Backoff exceeded 1 hour. Emptying queue and stop retrying until server is up.',
-			);
-			this.dropQueues();
-			this.retryCount = 0;
-			this.nextRetryAt = Infinity;
-			this.clearRetryTimer();
-			return;
-		}
-
-		this.nextRetryAt = Date.now() + backoff;
-
-		this.logger.info(
-			{
-				destination: this.destination,
-				retryCount: this.retryCount,
-				maxRetries: this.retryConfig.maxRetries,
-				backoffMs: backoff,
-			},
-			'Scheduling retry',
-		);
-
-		// Clear any existing timer before scheduling a new retry
-		this.clearRetryTimer();
-		this.retryTimerId = setTimeout(() => {
-			// The timer firing means the backoff period has elapsed, so clear the
-			// gate and let processQueue() run instead of re-checking the wall clock.
-			// Re-checking Date.now() here is fragile under fake timers that advance
-			// the timer queue without advancing the mocked clock.
-			this.nextRetryAt = 0;
-			this.retryTimerId = null;
-			void this.processQueue();
-		}, backoff);
+		return this.store.acknowledge(lease);
 	}
 }

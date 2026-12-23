@@ -39,10 +39,7 @@ export class SendJoinService {
 
 		// fetch state before allowing join here - TODO: don't just persist the membership like this
 		const state = await stateService.getLatestRoomState(roomId);
-		await stateService.handlePdu(joinEvent);
-
-		// accepted? allow other servers to start processing already
-		void this.federationService.sendEventToAllServersInRoom(joinEvent);
+		await this.federationService.sendEventToAllServersInRoom(joinEvent);
 		void this.stickyEventService.catchUpIfNewServer(joinEvent, state);
 
 		const { configService } = this;

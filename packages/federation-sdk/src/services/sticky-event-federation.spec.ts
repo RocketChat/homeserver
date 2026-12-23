@@ -50,7 +50,6 @@ describe('sticky events over federation', () => {
 				);
 				return sent;
 			},
-			handlePdu: async () => undefined,
 		} as unknown as StateService;
 
 		const sender = new EventSenderService(
@@ -116,6 +115,7 @@ describe('sticky events over federation', () => {
 				null as never,
 				{ findById: async () => null } as unknown as EventRepository,
 				{ create: stage } as unknown as EventStagingRepository,
+				null as never,
 				null as never,
 				null as never,
 			);

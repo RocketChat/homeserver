@@ -1,5 +1,37 @@
 import { extractDomainFromId, RoomState } from '@rocket.chat/federation-room';
 import type { EventID, Pdu, PersistentEventBase, State, UserID } from '@rocket.chat/federation-room';
+import * as z from 'zod';
+
+export const encryptedReplacement = z.object({
+	'algorithm': z.literal('m.megolm.v1.aes-sha2'),
+	'ciphertext': z.string().min(1),
+	'session_id': z.string().min(1),
+	'sender_key': z.string().optional(),
+	'device_id': z.string().optional(),
+	'm.relates_to': z.strictObject({ rel_type: z.literal('m.replace'), event_id: z.string().startsWith('$').min(2) }),
+});
+
+// Never publish extra cleartext fields supplied by a local caller.
+export const localEncryptedReplacement = encryptedReplacement.strict();
+
+const replyEventId = z
+	.string()
+	.regex(/^\$[A-Za-z0-9_.:+/-]{1,254}$/)
+	.brand('EventID');
+const inReplyTo = z.strictObject({ event_id: replyEventId });
+
+export const encryptedReply = localEncryptedReplacement.extend({
+	'm.relates_to': z.strictObject({ 'm.in_reply_to': inReplyTo }),
+});
+
+export const encryptedThread = localEncryptedReplacement.extend({
+	'm.relates_to': z.strictObject({
+		'rel_type': z.literal('m.thread'),
+		'event_id': replyEventId,
+		'is_falling_back': z.boolean().optional(),
+		'm.in_reply_to': inReplyTo.optional(),
+	}),
+});
 
 /** The room data the relation checks read; the state service provides it. */
 export interface EventLookup {
@@ -40,6 +72,11 @@ export function isValidReplacement(replacement: PersistentEventBase, original: P
 		return false;
 	}
 
+	if (original.type === 'm.room.encrypted') {
+		const content = original.getContent();
+		return !replacement.rejected && 'ciphertext' in content && !!content.ciphertext;
+	}
+
 	// encrypted edits carry their new content inside the ciphertext
 	const edit = replacement.event;
 	return edit.type !== 'm.room.message' || isJsonObject(edit.content['m.new_content']);
@@ -55,6 +92,7 @@ export async function isNotifiableEdit(event: PersistentEventBase, lookup: Event
 		return true;
 	}
 
+	if (event.type === 'm.room.encrypted' && !encryptedReplacement.safeParse(event.getContent()).success) return false;
 	const original = relation.event_id ? await lookup.getEvent(relation.event_id) : null;
 	return isValidReplacement(event, original);
 }
@@ -67,8 +105,9 @@ export async function isNotifiableEdit(event: PersistentEventBase, lookup: Event
 export async function isRedactionAllowed(
 	redaction: PersistentEventBase,
 	target: PersistentEventBase,
-	lookup: EventLookup,
+	lookup: Pick<EventLookup, 'getStateBeforeEvent'>,
 ): Promise<boolean> {
+	if (target.type === 'm.room.encrypted' && (redaction.isState() || redaction.rejected || target.rejected)) return false;
 	if (target.roomId !== redaction.roomId || target.isCreateEvent()) {
 		return false;
 	}

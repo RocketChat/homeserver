@@ -15,12 +15,16 @@ import { Collection } from 'mongodb';
 import { container } from 'tsyringe';
 
 import { StagingAreaListener } from './listeners/staging-area.listener';
+import { assertDeliveryStartup } from './repositories/delivery-startup.repository';
+import { DeliveryStatsRepository } from './repositories/delivery-stats.repository';
+import { E2EERepository } from './repositories/e2ee.repository';
 import { Key } from './repositories/key.repository';
 import { Lock } from './repositories/lock.repository';
 import { RoomAlias } from './repositories/room-alias.repository';
 import { Room } from './repositories/room.repository';
 import { Server } from './repositories/server.repository';
 import { StateGraphStore } from './repositories/state-graph.repository';
+import { TransactionRepository } from './repositories/transaction.repository';
 import { Upload } from './repositories/upload.repository';
 import { User } from './repositories/user.repository';
 import { FederationSDK } from './sdk';
@@ -39,6 +43,10 @@ container.register<AppServiceConfigProvider>(APPSERVICE_CONFIG_PROVIDER, {
 	},
 });
 
+export { MatrixError, isMatrixError, type MatrixErrorCode } from './matrix-error';
+export type { MatrixOperations, MatrixOperationArgs } from './matrix-operations';
+export type { DeviceStatus } from './repositories/e2ee.repository';
+export type { DeliveryStats } from './repositories/delivery-stats.repository';
 export { FederationRequestError } from './services/federation-request.service';
 export { EventEmitterService } from './services/event-emitter.service';
 
@@ -94,6 +102,16 @@ export async function init({
 }) {
 	const dbConnection = new DatabaseConnectionService(dbConfig);
 	const db = await dbConnection.getDb();
+	try {
+		await assertDeliveryStartup(db);
+	} catch (error) {
+		await dbConnection.disconnect();
+		throw error;
+	}
+
+	container.registerInstance(DeliveryStatsRepository, new DeliveryStatsRepository(db));
+	container.registerInstance(E2EERepository, new E2EERepository(db));
+	container.registerInstance(TransactionRepository, new TransactionRepository(db));
 
 	container.register<Collection<EventStore>>('EventCollection', {
 		useValue: db.collection<EventStore>('rocketchat_federation_events'),
@@ -149,6 +167,7 @@ export async function init({
 
 	// this is required to initialize the listener and register the queue handler
 	container.resolve(StagingAreaListener);
+	void federationSDK.e2ee.start();
 
 	// Wire the event router into the homeserver event emitter so appservices
 	// receive transactions for events in their namespaces.
@@ -186,11 +205,8 @@ export async function init({
 		});
 	});
 
-	// sticky events pushed to a destination that was given up on are pushed again once it is reachable
 	const stickyEventService = container.resolve(StickyEventService);
-	container.resolve(FederationSenderService).setDroppedPdusRecoveredHandler((destination) => {
-		void stickyEventService.pushOwnStickyEventsToServers(destination);
-	});
+	void container.resolve(FederationSenderService).start();
 
 	// once the db is initialized we look for old staged events and try to process them
 	setTimeout(async () => {

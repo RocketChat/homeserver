@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, jest, mock, spyOn } from 'bun:test';
+import { randomUUID } from 'node:crypto';
 
-import { ForbiddenError } from '@rocket.chat/federation-core';
+import { type FetchResponse, ForbiddenError } from '@rocket.chat/federation-core';
 import {
 	type EventID,
 	type Pdu,
@@ -13,18 +14,21 @@ import {
 	type StateMapKey,
 	type UserID,
 } from '@rocket.chat/federation-room';
-import type { Collection } from 'mongodb';
+import { type Collection, MongoClient } from 'mongodb';
 import { container } from 'tsyringe';
 
 import { EventRejectedError, FederationValidationService, federationSDK, init } from '..';
-import { AppConfig, ConfigService } from './config.service';
+import { type AppConfig, ConfigService } from './config.service';
+import { EventFetcherService } from './event-fetcher.service';
 import { EventService } from './event.service';
+import { FederationRequestService } from './federation-request.service';
 import { FederationSenderService } from './federation-sender.service';
 import { FederationService } from './federation.service';
 import { RoomService } from './room.service';
 import { StateService } from './state.service';
 import { NEW_SERVER_CATCH_UP_DELAY_MS, StickyEventService } from './sticky-event.service';
 import { StagingAreaQueue } from '../queues/staging-area.queue';
+import { EventStagingRepository } from '../repositories/event-staging.repository';
 import { EventRepository } from '../repositories/event.repository';
 import { LOCK_KEEP_ALIVE_INTERVAL_MS, LOCK_TIMEOUT_MS, type Lock, LockRepository } from '../repositories/lock.repository';
 
@@ -34,22 +38,28 @@ describe('RoomService', async () => {
 		return;
 	}
 
-	beforeAll(async () => {
-		const databaseConfig = {
-			uri: process.env.MONGO_URI || 'mongodb://localhost:27017?directConnection=true',
-			name: 'matrix_test',
-			poolSize: 100,
-		};
+	const database = new URL(process.env.MONGO_URL ?? 'mongodb://127.0.0.1:27017');
+	database.pathname = `/matrix_rooms_${randomUUID()}`;
 
-		await init({
-			dbConfig: databaseConfig,
-		});
+	beforeAll(async () => {
+		await init({ dbConfig: { uri: database.href, poolSize: 100 } });
 
 		federationSDK.setConfig({
 			signingKey: '',
 			serverName: 'example.com',
 			enableStickyEvents: true,
 		} as AppConfig);
+	});
+
+	afterAll(async () => {
+		await federationSDK.e2ee.stop();
+		await container.resolve(FederationSenderService).stop();
+		const cleanup = new MongoClient(database.href);
+		try {
+			await cleanup.db().dropDatabase();
+		} finally {
+			await cleanup.close();
+		}
 	});
 
 	const configService = new ConfigService();
@@ -122,6 +132,18 @@ describe('RoomService', async () => {
 	};
 
 	describe('createRoom', () => {
+		it('keeps an invite-only room addressable by ID when its display name is not a registered alias', async () => {
+			const owner = '@owner:example.com' as UserID;
+			const { roomCreateEvent } = await createRoom(owner, 'invite');
+			const state = await stateService.getLatestRoomState(roomCreateEvent.roomId);
+			expect(state.get('m.room.name:')?.getContent()).toMatchObject({ name: 'Test Room' });
+			expect(state.has('m.room.canonical_alias:')).toBe(false);
+
+			const named = await federationSDK.createRoomV2({ owner, name: 'Named Room', joinRule: 'invite', alias: 'registered' });
+			const registered = await stateService.getLatestRoomState(named.room_id);
+			expect(registered.get('m.room.canonical_alias:')?.getContent()).toMatchObject({ alias: '#registered:example.com' });
+		});
+
 		it('should create room correctly', async () => {
 			const username = '@alice:example.com' as UserID;
 			const { roomCreateEvent, roomNameEvent, joinRuleEvent, powerLevelEvent, creatorMembershipEvent } = await createRoom(
@@ -194,6 +216,113 @@ describe('RoomService', async () => {
 			const state = await stateService.getLatestRoomState(roomId);
 
 			expect(state.get('m.room.power_levels:')?.getContent().events['org.matrix.msc3401.call.member']).toBe(0);
+		});
+
+		it('includes joined history and Megolm in the first remote direct message invite', async () => {
+			const creatorUserId = '@alice:example.com' as UserID;
+			const peer = '@meshpeer:rc2' as UserID;
+			const get = spyOn(container.resolve(FederationRequestService), 'get').mockResolvedValue({});
+			const put = spyOn(container.resolve(FederationRequestService), 'put').mockImplementation(async (_server, _url, body) => ({
+				event: body?.event,
+			}));
+			try {
+				const roomId = await federationSDK.createDirectMessage({ creatorUserId, members: [peer], encrypted: true });
+				expect(put).toHaveBeenCalledTimes(1);
+				const [server, path, body] = put.mock.calls[0];
+				expect(server).toBe('rc2');
+				expect(path).toContain('/v2/invite/');
+				expect(body?.event).toMatchObject({
+					room_id: roomId,
+					sender: creatorUserId,
+					state_key: peer,
+					content: { membership: 'invite', is_direct: true },
+				});
+				const state = await stateService.getLatestRoomState(roomId);
+				for (const [type, content] of [
+					['m.room.join_rules', { join_rule: 'invite' }],
+					['m.room.history_visibility', { history_visibility: 'joined' }],
+					['m.room.encryption', { algorithm: 'm.megolm.v1.aes-sha2' }],
+				] as const) {
+					expect(body?.invite_room_state).toContainEqual({ type, content, sender: creatorUserId, state_key: '' });
+					expect(state.get(`${type}:`)?.getContent()).toEqual(content);
+				}
+				expect(state.get(`m.room.member:${peer}`)?.getMembership()).toBe('invite');
+			} finally {
+				get.mockRestore();
+				put.mockRestore();
+			}
+		});
+
+		it('delivers a signed reinvite as room state when another member remains on the invited server', async () => {
+			const alice = '@alice:example.com' as UserID;
+			const bob = '@bob:resident.example' as UserID;
+			const carol = '@carol:resident.example' as UserID;
+			const { roomCreateEvent } = await createRoom(alice, 'public');
+			const { roomId } = roomCreateEvent;
+			for await (const [user, membership] of [[bob, 'join'], [carol, 'join'], [carol, 'leave']] as const) {
+				await stateService.handlePdu(await stateService.buildEvent<'m.room.member'>({
+					type: 'm.room.member', room_id: roomId, sender: user, state_key: user, content: { membership },
+					auth_events: [], prev_events: [], depth: 0, origin_server_ts: Date.now(),
+				}));
+			}
+
+			const requests = container.resolve(FederationRequestService);
+			const get = spyOn(requests, 'get').mockResolvedValue({});
+			const put = spyOn(requests, 'put').mockImplementation(async (_server, _url, body) => ({ event: body?.event }));
+			const delivered: Pdu[] = [];
+			const transport = spyOn(requests, 'makeSignedRequest').mockImplementation(async ({ domain, signedBody, beforeSend }) => {
+				await beforeSend?.();
+				if (domain === 'resident.example') delivered.push(...(signedBody?.pdus as Pdu[]));
+				return { status: 200 } as FetchResponse<never>;
+			});
+			try {
+				await federationSDK.inviteUserToRoom(carol, roomId, alice);
+				await container.resolve(FederationSenderService).notifyRemoteServerUp('resident.example');
+				expect(put).toHaveBeenCalledTimes(1);
+				expect(delivered).toEqual([expect.objectContaining({
+					room_id: roomId, state_key: carol, type: 'm.room.member', content: { membership: 'invite' },
+				})]);
+			} finally {
+				get.mockRestore();
+				put.mockRestore();
+				transport.mockRestore();
+			}
+		});
+
+		it('never invites a direct message recipient if Megolm state fails to persist', async () => {
+			const persist = stateService.handlePdu.bind(stateService);
+			const save = spyOn(stateService, 'handlePdu').mockImplementation(async (event) => {
+				if (event.type === 'm.room.encryption') {
+					throw new Error('encryption write failed');
+				}
+				return persist(event);
+			});
+			const get = spyOn(container.resolve(FederationRequestService), 'get').mockResolvedValue({});
+			const put = spyOn(container.resolve(FederationRequestService), 'put').mockRejectedValue(new Error('unexpected invitation'));
+			try {
+				await expect(
+					federationSDK.createDirectMessage({
+						creatorUserId: '@alice:example.com' as UserID,
+						members: ['@meshpeer:rc2' as UserID],
+						encrypted: true,
+					}),
+				).rejects.toThrow('encryption write failed');
+				expect(put).not.toHaveBeenCalled();
+			} finally {
+				save.mockRestore();
+				get.mockRestore();
+				put.mockRestore();
+			}
+		});
+
+		it('keeps shared history in a direct message without a Megolm request', async () => {
+			const roomId = await federationSDK.createDirectMessage({
+				creatorUserId: '@alice:example.com' as UserID,
+				members: ['@bob:example.com' as UserID],
+			});
+			const state = await stateService.getLatestRoomState(roomId);
+			expect(state.get('m.room.history_visibility:')?.getContent()).toEqual({ history_visibility: 'shared' });
+			expect(state.has('m.room.encryption:')).toBe(false);
 		});
 
 		it.skip('should create direct message room correctly', async () => {
@@ -315,7 +444,7 @@ describe('RoomService', async () => {
 
 			const { roomId } = roomCreateEvent;
 
-			await roomService.joinUser(roomId, username, secondaryUsername);
+			await roomService.joinUser(roomId, secondaryUsername);
 
 			expect(
 				await stateService.getLatestRoomState(roomId).then((state) => {
@@ -344,8 +473,8 @@ describe('RoomService', async () => {
 			const { roomCreateEvent } = await createRoom(alice, 'public');
 			const { roomId } = roomCreateEvent;
 
-			await roomService.joinUser(roomId, alice, bob);
-			await roomService.joinUser(roomId, alice, carol);
+			await roomService.joinUser(roomId, bob);
+			await roomService.joinUser(roomId, carol);
 
 			await federationSDK.updateUserPowerLevel(roomId, bob, 50, alice);
 			await federationSDK.updateUserPowerLevel(roomId, carol, 25, alice);
@@ -430,7 +559,6 @@ describe('RoomService', async () => {
 
 		const createRoomWithRemoteInvite = async () => {
 			spyOn(federationService, 'inviteUser').mockImplementation(async (inviteEvent) => ({ event: inviteEvent.event }) as any);
-			spyOn(federationService, 'sendEventToAllServersInRoom').mockResolvedValue();
 
 			const { roomCreateEvent } = await createRoom(alice, 'invite');
 			await federationSDK.inviteUserToRoom(carol, roomCreateEvent.roomId, alice);
@@ -529,6 +657,37 @@ describe('RoomService', async () => {
 				return { state: [], auth_chain: [], event: joinEvent.event, servers_in_room: [] } as any;
 			});
 		};
+
+		it.each(['joined', 'shared'] as const)('resolves a missing predecessor without replaying restricted %s history', async (visibility) => {
+			const sender = '@alice:remote.com' as UserID;
+			const fields = { sender, room_id: remoteRoomId, origin_server_ts: 100, auth_events: [], prev_events: [], depth: 2 };
+			const message = PersistentEventFactory.createFromRawEvent<'m.room.message'>(
+				{ ...fields, type: 'm.room.message', content: { msgtype: 'm.text', body: 'before the invite' } },
+				'10',
+			);
+			const invite = PersistentEventFactory.createFromRawEvent<'m.room.member'>(
+				{ ...fields, type: 'm.room.member', content: { membership: 'invite' }, state_key: bob, depth: 3, prev_events: [message.eventId] },
+				'10',
+			);
+			const history = PersistentEventFactory.createFromRawEvent<'m.room.history_visibility'>(
+				{ ...fields, type: 'm.room.history_visibility', state_key: '', content: { history_visibility: visibility } },
+				'10',
+			);
+			mockRemoteJoin();
+			spyOn(stateService, 'processInitialState').mockResolvedValue('' as never);
+			spyOn(stateService, 'isRoomStatePartial').mockResolvedValueOnce(true).mockResolvedValue(false);
+			spyOn(stateService, 'getPartialEvents').mockResolvedValue([invite]);
+			spyOn(container.resolve(EventFetcherService), 'fetchEventsFromFederation').mockResolvedValue([message.event]);
+			const resolve = spyOn(stateService, '_resolveStateAtEvent').mockResolvedValue(undefined);
+			spyOn(stateService, 'getStateAtEvent').mockResolvedValue(new Map([['m.room.history_visibility:', history]]) as never);
+			const stage = spyOn(container.resolve(EventStagingRepository), 'create').mockResolvedValue(undefined as never);
+			spyOn(eventService, 'processIncomingPDUs').mockResolvedValue();
+
+			await roomService.joinUser(remoteRoomId, bob);
+
+			expect(resolve.mock.calls.map(([event]) => event.eventId)).toEqual([message.eventId, invite.eventId]);
+			expect(stage.mock.calls.map(([id]) => id)).toEqual(visibility === 'joined' ? [] : [message.eventId]);
+		});
 
 		it('keeps the staging area out of the room until the send_join state is stored', async () => {
 			let stagingCouldLockDuringInitialState: boolean | undefined;
@@ -738,7 +897,7 @@ describe('RoomService', async () => {
 
 			const stateAfterLeave = await stateService.getLatestRoomState(roomId);
 			expect(stateAfterLeave.get(stateMapKey)?.eventId).toBe(left.eventId);
-			expect(stateAfterLeave.get(stateMapKey)?.getContent()).toEqual({});
+			expect(stateAfterLeave.get(stateMapKey)?.event.content).toEqual({});
 		});
 
 		it('should let a member without privileges publish their call membership', async () => {
@@ -1020,9 +1179,11 @@ describe('RoomService', async () => {
 			const roomId = await createRoomWithRemoteMember();
 			await receiveFromRemoteMember(roomId, { msc4354_sticky: { duration_ms: 3_600_000 } }, Date.now());
 
-			// sending the event already relays it once, in the background
-			const sendPDUToMultiple = spyOn(container.resolve(FederationSenderService), 'sendPDUToMultiple').mockImplementation(() => undefined);
-			const sendPDU = spyOn(container.resolve(FederationSenderService), 'sendPDU').mockImplementation(() => undefined);
+			const transport = spyOn(container.resolve(FederationRequestService), 'makeSignedRequest').mockImplementation(async ({ beforeSend }) => {
+				await beforeSend?.();
+				return { status: 200 } as FetchResponse<never>;
+			});
+			const sendPDU = spyOn(container.resolve(FederationSenderService), 'sendPDU').mockResolvedValue(undefined);
 			try {
 				const { eventId } = await federationSDK.sendStickyEvent(
 					roomId,
@@ -1039,7 +1200,8 @@ describe('RoomService', async () => {
 				expect((await container.resolve(EventRepository).findById(eventId))?.event).toEqual(pushed[0][1]);
 			} finally {
 				sendPDU.mockRestore();
-				sendPDUToMultiple.mockRestore();
+				await container.resolve(FederationSenderService).notifyRemoteServerUp('remote.example.com');
+				transport.mockRestore();
 			}
 		});
 
@@ -1075,10 +1237,9 @@ describe('RoomService', async () => {
 					catchUps.push(callback);
 					return { unref: () => undefined };
 				}) as unknown as typeof setTimeout),
-				spyOn(container.resolve(FederationSenderService), 'sendPDU').mockImplementation((destination: string, pdu: Pdu) => {
+				spyOn(container.resolve(FederationSenderService), 'sendPDU').mockImplementation(async (destination: string, pdu: Pdu) => {
 					queued.push([destination, pdu]);
 				}),
-				spyOn(container.resolve(FederationSenderService), 'sendPDUToMultiple').mockImplementation(() => undefined),
 			];
 		});
 

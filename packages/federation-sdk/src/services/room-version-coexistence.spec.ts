@@ -46,9 +46,10 @@ describe('room version coexistence', async () => {
 		await database.disconnect();
 	});
 
+	const eventRepository = new EventRepository(eventCollection);
 	const stateService = new StateService(
 		new StateGraphRepository(stateGraphCollection),
-		new EventRepository(eventCollection),
+		eventRepository,
 		{ getSigningKey: async () => undefined, serverName: 'example.com' } as unknown as ConfigService,
 		{ notify: () => Promise.resolve() } as unknown as EventService,
 	);
@@ -373,7 +374,7 @@ describe('room version coexistence', async () => {
 			const atRoomVersion = PersistentEventFactory.createFromRawEvent(fetched, '12').eventId;
 
 			const fetcher = new EventFetcherService(
-				new EventRepository(eventCollection),
+				eventRepository,
 				{ getEvent: async () => ({ pdus: [fetched] }) } as unknown as FederationService,
 				{ serverName: 'example.com' } as unknown as ConfigService,
 				stateService,
@@ -413,7 +414,7 @@ describe('room version coexistence', async () => {
 		expect(atRoomVersion).not.toBe(atOtherVersion);
 
 		const fetcher = new EventFetcherService(
-			new EventRepository(eventCollection),
+			eventRepository,
 			{ getEvent: async () => ({ pdus: [fetched] }) } as unknown as FederationService,
 			{ serverName: 'example.com' } as unknown as ConfigService,
 			stateService,

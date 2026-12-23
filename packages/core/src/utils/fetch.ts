@@ -14,33 +14,19 @@ export type MultipartResult = {
  * https://spec.matrix.org/v1.15/server-server-api/#get_matrixfederationv1mediadownloadmediaid
  */
 function parseMultipart(buffer: Buffer, boundary: string): MultipartResult {
-	const bufferStr = buffer.toString();
-
-	// check if the second part contains a Location header (CDN redirect)
-	// pattern: after first boundary and JSON part, look for Location header
-	const parts = bufferStr.split(`--${boundary}`);
-	if (parts.length >= 3) {
-		const secondPart = parts[2];
-		const locationMatch = secondPart.match(/\r?\nLocation:\s*(.+)\r?\n/i);
-
-		if (locationMatch) {
-			return {
-				content: Buffer.from(''),
-				redirect: locationMatch[1].trim(),
-			};
-		}
-	}
-
-	// find where the last part's content starts (after the last \r\n\r\n)
-	const lastHeaderEnd = buffer.lastIndexOf('\r\n\r\n');
-	if (lastHeaderEnd === -1) return { content: buffer };
-
-	const binaryStart = lastHeaderEnd + 4;
-	const closingBoundary = buffer.lastIndexOf(`\r\n--${boundary}`);
-
-	const content = closingBoundary > binaryStart ? buffer.subarray(binaryStart, closingBoundary) : buffer.subarray(binaryStart);
-
-	return { content };
+	// Encrypted bytes can contain blank lines and header-like strings. Only inspect the media part's headers.
+	const separator = Buffer.from(`\r\n--${boundary}`);
+	const first = buffer.indexOf(`--${boundary}\r\n`);
+	if (first < 0) throw new Error('Missing Matrix metadata part');
+	const part = buffer.indexOf(separator, first + separator.length);
+	const closing = buffer.lastIndexOf(Buffer.from(`\r\n--${boundary}--`));
+	if (part < 0 || part === closing) throw new Error('Missing Matrix media part');
+	const start = part + separator.length;
+	const end = buffer.indexOf('\r\n\r\n', start);
+	if (end < 0 || end - start > 16384 || closing < end + 4) throw new Error('Invalid Matrix media part');
+	const location = buffer.toString('latin1', start, end).match(/\r\nLocation:[ \t]*([^\r\n]+)/i);
+	if (location) return { content: Buffer.alloc(0), redirect: location[1].trim() };
+	return { content: buffer.subarray(end + 4, closing) };
 }
 
 async function handleJson<T>(contentType: string, body: () => Promise<Buffer>): Promise<T> {
@@ -82,7 +68,12 @@ async function handleMultipartRedirect<T>(redirect: string): Promise<FetchRespon
 	return redirectResponse;
 }
 
-async function handleMultipart<T>(contentType: string, body: () => Promise<Buffer>, depth = 0): Promise<MultipartResult> {
+async function handleMultipart<T>(
+	contentType: string,
+	body: () => Promise<Buffer>,
+	maxBytes?: number,
+	depth = 0,
+): Promise<MultipartResult> {
 	if (!/\bmultipart\b/i.test(contentType)) {
 		throw new Error('Content-Type is not multipart');
 	}
@@ -98,31 +89,34 @@ async function handleMultipart<T>(contentType: string, body: () => Promise<Buffe
 	const multipart = parseMultipart(await body(), boundary);
 
 	if (multipart.redirect) {
+		if (maxBytes !== undefined) throw new Error('Media redirect not allowed');
 		if (depth >= 5) {
 			throw new Error('Too many redirects in multipart response');
 		}
 
 		const redirectResponse = await handleMultipartRedirect<T>(multipart.redirect);
-		return handleMultipart(redirectResponse.headers['content-type'] || '', redirectResponse.body, depth + 1);
+		return handleMultipart(redirectResponse.headers['content-type'] || '', redirectResponse.body, undefined, depth + 1);
 	}
 
+	if (maxBytes !== undefined && multipart.content.length > maxBytes) throw new Error('Media exceeds size limit');
 	return multipart;
 }
 
 export type FetchResponse<T> = {
 	ok: boolean;
 	status: number | undefined;
+	errorCode?: string;
 	headers: IncomingHttpHeaders;
 	buffer: () => Promise<Buffer>;
 	json: () => Promise<T>;
 	text: () => Promise<string>;
-	multipart: () => Promise<MultipartResult>;
+	multipart: (maxBytes?: number) => Promise<MultipartResult>;
 	body: () => Promise<Buffer>;
 };
 
 // lazily reads the full response body once, enforcing a size limit and cleaning up listeners.
 // `isConsumed` lets fetch() drain an untouched body so the paused socket is always released.
-function readBody(res: IncomingMessage): { read: () => Promise<Buffer>; isConsumed: () => boolean } {
+function readBody(res: IncomingMessage, maxBytes = 50 * 1024 * 1024): { read: () => Promise<Buffer>; isConsumed: () => boolean } {
 	let consumed = false;
 	let body: Promise<Buffer>;
 
@@ -132,13 +126,11 @@ function readBody(res: IncomingMessage): { read: () => Promise<Buffer>; isConsum
 			body = new Promise<Buffer>((resolve, reject) => {
 				const chunks: Buffer[] = [];
 
-				// TODO: Make @hs/core fetch size limit configurable
 				let total = 0;
-				const MAX_RESPONSE_BYTES = 50 * 1024 * 1024; // 50 MB
 
 				const onData = (chunk: Buffer) => {
 					total += chunk.length;
-					if (total > MAX_RESPONSE_BYTES) {
+					if (total > maxBytes) {
 						const err = new Error('Response exceeds size limit');
 						res.destroy(err);
 						cleanup();
@@ -184,10 +176,11 @@ function readBody(res: IncomingMessage): { read: () => Promise<Buffer>; isConsum
 }
 
 // fallback response returned when the request never produced a usable response
-function errorResponse<T>(reason: string): FetchResponse<T> {
+function errorResponse<T>(reason: string, errorCode?: string): FetchResponse<T> {
 	return {
 		ok: false,
 		status: undefined,
+		errorCode,
 		headers: {},
 		buffer: () => Promise.reject(reason),
 		json: () => Promise.reject(reason),
@@ -200,7 +193,7 @@ function errorResponse<T>(reason: string): FetchResponse<T> {
 // works for both http and https. for https on a multihomed server (same server hosting
 // multiple homeservers) we must verify the cert with the right SNI (hostname), or else the
 // cert check fails because we connect through the ip and not the hostname (due to matrix spec).
-export async function fetch<T>(url: URL, options: RequestInit): Promise<FetchResponse<T>> {
+export async function fetch<T>(url: URL, options: RequestInit & { maxResponseBytes?: number }): Promise<FetchResponse<T>> {
 	const isHttps = url.protocol === 'https:';
 	const transport = isHttps ? https : http;
 
@@ -230,7 +223,7 @@ export async function fetch<T>(url: URL, options: RequestInit): Promise<FetchRes
 				res.once('error', reject);
 				res.pause();
 
-				const bodyReader = readBody(res);
+				const bodyReader = readBody(res, options.maxResponseBytes);
 
 				// Safety net: if the caller never reads the body, drain it on the next
 				// tick so the paused socket is released instead of leaking. Callers are
@@ -275,7 +268,7 @@ export async function fetch<T>(url: URL, options: RequestInit): Promise<FetchRes
 			buffer: () => response.body(),
 			json: () => handleJson<T>(contentType, response.body),
 			text: () => handleText(contentType, response.body),
-			multipart: () => handleMultipart(contentType, response.body),
+			multipart: (maxBytes) => handleMultipart(contentType, response.body, maxBytes),
 			body: response.body,
 			status: response.statusCode,
 			headers: response.headers,
@@ -283,6 +276,7 @@ export async function fetch<T>(url: URL, options: RequestInit): Promise<FetchRes
 	} catch (err) {
 		const reason = err instanceof Error ? err.message : String(err);
 
-		return errorResponse<T>(reason);
+		const code = err instanceof Error && 'code' in err && typeof err.code === 'string' ? err.code : undefined;
+		return errorResponse<T>(reason, code);
 	}
 }
